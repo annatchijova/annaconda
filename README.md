@@ -69,9 +69,7 @@ The three things it is, at once:
   is proven today.
 
 > Built for the **All Things Agentic Hackathon** (Google / Gemini).
-> Live: **https://vigia-live-1028999311218.us-central1.run.app**
-> Pitch deck: **https://vigia-live-1028999311218.us-central1.run.app/deck#1**
-
+> Live: https://vigia-live-1048644120951.us-central1.run.app/
 ---
 
 ## The one invariant
