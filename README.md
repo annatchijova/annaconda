@@ -68,8 +68,6 @@ The three things it is, at once:
   [Live telemetry](#live-telemetry-how-evidence-gets-in) for exactly how far this
   is proven today.
 
-
-
 ---
 
 ## The one invariant
