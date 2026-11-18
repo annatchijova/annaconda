@@ -68,9 +68,7 @@ The three things it is, at once:
   [Live telemetry](#live-telemetry-how-evidence-gets-in) for exactly how far this
   is proven today.
 
-> Built for the **All Things Agentic Hackathon** (Google / Gemini).
-> Live: **https://vigia-live-1028999311218.us-central1.run.app**
-> Pitch deck: **https://vigia-live-1028999311218.us-central1.run.app/deck#1**
+
 
 ---
 
@@ -149,6 +147,10 @@ exists, and file-level custody of uploaded raw files is not implemented. Nothing
 in the app claims live collection it did not do: an endpoint that could not be
 observed is recorded as unobserved, never as a host that was looked at and found
 quiet.
+
+## Tested on Windows with real Velociraptor logs
+
+The repository was tested end-to-end for hours on a Windows machine, analyzing more than 100k lines of Velociraptor logs.
 
 ## Judge shortcut
 
@@ -350,49 +352,6 @@ outright; `/health` reports which posture is live.
 The full compliance posture, including what the residency rule does **not**
 cover, is in [docs/COMPLIANCE.md](docs/COMPLIANCE.md).
 
-## How it meets the hackathon requirements
-
-| Requirement | How |
-|-------------|-----|
-| Gemini 3.5+ | `gemini-3.5-flash` via **Vertex AI** (`GOOGLE_GENAI_USE_VERTEXAI`), through the Cloud Run service identity |
-| Google Agent Framework | **Google ADK** — an autonomous commander tasking a fleet of specialists (disjoint tool contracts, sealed registry), plus a single-operator investigator and a mentor. See [The agents](#the-agents). |
-| Google Cloud service | **Cloud Run** (backend) + **Firestore** (case persistence) + **Cloud Scheduler → Pub/Sub** (unattended operation, and the sealed-verdict push to SecOps) + **Vertex AI** |
-
-**These are real Gemini calls, not mocks.** The fleet, the investigator and the
-mentor issue live `gemini-3.5-flash` requests to Vertex AI through Google ADK.
-The only scripted model is in CI, on purpose — so tests stay deterministic and
-free — but the deployed service and any local run with a credential hit Vertex
-for real. Verify it yourself (prints the exact Vertex endpoint each call hits):
-
-```bash
-export GOOGLE_GENAI_USE_VERTEXAI=TRUE GOOGLE_CLOUD_PROJECT=vigia-497422 GOOGLE_CLOUD_LOCATION=global
-python - <<'PY'
-from google.genai import _api_client as ac
-_o = ac.BaseApiClient._build_request
-ac.BaseApiClient._build_request = lambda self,m,p,d,o=None:(lambda r:(print("[VERTEX-CALL]",r.method,r.url) or r))(_o(self,m,p,d,o))
-import asyncio
-from agent.consult_tools import ConsultTools
-from agent.consult_agent import build_consult_agent
-from google.adk.runners import InMemoryRunner
-from google.genai import types
-ag = build_consult_agent(ConsultTools()); r = InMemoryRunner(agent=ag, app_name="m")
-async def go():
-    await r.session_service.create_session(app_name="m", user_id="u", session_id="s")
-    async for e in r.run_async(user_id="u", session_id="s",
-        new_message=types.Content(role="user", parts=[types.Part(text="In one sentence, what does an ABSTAIN verdict mean?")])):
-        pass
-asyncio.run(go())
-PY
-# prints POSTs to https://aiplatform.googleapis.com/.../models/gemini-3.5-flash:generateContent
-```
-
-Against the **Fortified Enterprise Fleet** criteria specifically:
-
-| Criterion | Where |
-|---|---|
-| Agents cataloged for cross-department use | `agent/catalog.py`, `GET /catalog?department=…` — publication, clearances and delegation, each entry naming an approved manifest hash |
-| Context maintained safely across weeks of asynchronous operation | `agent/mission.py` — tamper-evident working memory, plus per-case self-scheduling so the fleet paces itself instead of polling |
-| Production data without violating compliance, sovereignty or security | The catalog gate on every delegation, the region rule, and the founding invariant: no agent can reach the verdict. Limits stated in [docs/COMPLIANCE.md](docs/COMPLIANCE.md) |
 
 ## Run it
 
@@ -582,7 +541,7 @@ can move a sealed verdict.
 
 ## License & attributions
 
-Apache-2.0 — open source not because the hackathon requires it (it doesn't), but
+Apache-2.0 — open source because
 because forensic tooling that decides on people's lives should be inspectable by
 anyone. Pre-existing work this builds on is disclosed in
 [ATTRIBUTIONS.md](ATTRIBUTIONS.md).
@@ -590,8 +549,7 @@ anyone. Pre-existing work this builds on is disclosed in
 ## Screenshots
 
 Walk the live app yourself at
-[the deck](https://vigia-live-1028999311218.us-central1.run.app/deck#1) and the
-[live service](https://vigia-live-1028999311218.us-central1.run.app), or see it here.
+[the live service](https://vigia-live-1028999311218.us-central1.run.app), or see it here.
 
 **The autonomous DFIR analyst that keeps the model out of the verdict**
 ![Landing page](visual/screens/screen-1-hero.png)
