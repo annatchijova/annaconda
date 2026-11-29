@@ -80,7 +80,9 @@ core/                the deterministic sealed engine (CAIE adjudication, MITRE
 service/
   app.py             FastAPI app + all HTTP endpoints (/health, /cases, /exhibit,
                      /fleet-console, /tasks/sweep, ...)
-  case_store.py      per-case store: Firestore backend, honest degradation to memory
+  case_store.py      per-case store: Firestore, verified local files, or memory (announced)
+  mcp_server.py      read-only MCP bridge over the running service's GET routes
+  mcp_investigator.py  standalone MCP investigator: any model drives, no service/Google
   chain_store.py     bounded hash-chain segments (verdict + mission chains)
   tracing.py         OpenTelemetry -> Cloud Trace
 agent/
@@ -89,6 +91,8 @@ agent/
   purple_team_agent.py  the investigator (human-driven hunt loop)
   consult_agent.py   the mentor (read-only, teaches junior examiners)
   mission.py         tamper-evident mission memory + per-case self-scheduling (is_due)
+  investigation.py   shared investigator policy (gate, chain continuation, run loop)
+                     used by BOTH the HTTP service and the MCP investigator
   principal.py       identity: verified Google token vs asserted department
   catalog.py         the gate: who may task what, over which data class, in which region
   registry.py        sealed agent registry (refuses agents whose manifest hash isn't approved)

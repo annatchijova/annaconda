@@ -32,12 +32,12 @@ import urllib.parse
 import urllib.request
 from typing import Optional
 
-from mcp.server.fastmcp import FastMCP
+from service._mcp_compat import MCPServerClass
 
 BASE_URL = os.environ.get("ANNACONDA_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
 TIMEOUT_SECONDS = float(os.environ.get("ANNACONDA_MCP_TIMEOUT", "10"))
 
-mcp = FastMCP("annaconda")
+mcp = MCPServerClass("annaconda")
 
 
 def _get(path: str, params: Optional[dict] = None) -> dict:

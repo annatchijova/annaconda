@@ -86,7 +86,10 @@ def test_evidence_may_not_be_processed_outside_the_home_region():
 
 def test_only_the_core_reaching_agents_are_marked_as_such():
     reaching = {p["name"] for p in catalog.catalog() if p["reaches_sealed_core"]}
-    assert reaching == {"correlator", "vigia_purple_team"}
+    # vigia_mcp_investigator: the standalone MCP plane, deliberately added — it
+    # drives the same adjudicate() the single-operator investigator does.
+    assert reaching == {"correlator", "vigia_purple_team",
+                        "vigia_mcp_investigator"}
 
 
 def test_the_commander_reaches_the_core_only_by_delegation():
