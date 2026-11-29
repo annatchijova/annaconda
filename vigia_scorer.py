@@ -3,7 +3,7 @@ vigia_scorer.py — VIGÍA Forensic Intent Scorer
 ===============================================
 
 Part of the VIGÍA project — Forensic Intentionality Analysis Suite.
-Developed for the SANS FIND EVIL Hackathon 2026.
+Developed for the SANS FIND EVIL project-sprint 2026.
 Candidate for integration into SANS SIFT Workstation.
 
 License: Apache 2.0

@@ -1,7 +1,7 @@
 # annaconda / VIGÍA — Project Brief
 
 > Mini-brief: what this repo is today, and the evolution we want to build.
-> Hackathon / deadline: _(fill in)_
+> project-sprint / deadline: _(fill in)_
 
 ## What it is today
 

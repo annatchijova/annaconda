@@ -1,7 +1,7 @@
 # Attributions
 
 annaconda builds on pre-existing open-source work. This file discloses what was
-incorporated, per the disclosure requirement of the All Things Agentic Hackathon
+incorporated, per the disclosure requirement of the All Things Agentic project-sprint
 (Google/Gemini): pre-existing code may be used as a foundation provided the
 submission discloses it and demonstrably builds upon it.
 
@@ -18,7 +18,7 @@ under "New in this submission".
 <https://github.com/annatchijova/vigia-intent-analysis>
 
 A deterministic forensic-intent engine (Peircean semiotics, Daubert-oriented),
-originally built for the SANS FIND EVIL hackathon — pre-dates this submission.
+originally built for the SANS FIND EVIL project-sprint — pre-dates this delivery.
 annaconda uses it as its sealed decision core. Incorporated subsystems:
 
 - The deterministic scorer (`vigia_scorer.py`) and its dependency closure:
@@ -47,7 +47,7 @@ in this submission and are not imported by any module here.
 
 ---
 
-## New in this submission (built for this hackathon)
+## New in this delivery (built for this project-sprint)
 
 Everything that turns the deterministic core into a live, agentic, cloud tool:
 

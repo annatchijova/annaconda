@@ -1,6 +1,6 @@
 # Demo video script — annaconda (≤ 4 minutes)
 
-All Things Agentic Hackathon · category: **Fortified Enterprise Fleet**.
+All Things Agentic project-sprint · category: **Fortified Enterprise Fleet**.
 Record against the live service:
 **https://vigia-live-1028999311218.us-central1.run.app**
 

@@ -1,7 +1,7 @@
-# Devpost submission pack
+# project-page delivery pack
 
-Ready-to-paste text for the Devpost form and the two zero-code bonus posts.
-Confirm the exact hashtag and any category names on the live Devpost page before
+Ready-to-paste text for the project-page form and the two zero-code bonus posts.
+Confirm the exact hashtag and any category names on the live project-page page before
 posting.
 
 ---
@@ -76,7 +76,7 @@ via the Gemini Developer API, Firestore, Velociraptor (as an independent
 service), MITRE ATT&CK v14.1. The deterministic core is stdlib-only by design.
 The forensic engine (VIGÍA, including the CAIE cross-artifact engine) is prior
 work, disclosed in ATTRIBUTIONS.md; everything that makes it live and agentic
-was built for this hackathon.
+was built for this project-sprint.
 
 ## Challenges
 
@@ -137,13 +137,13 @@ cover the narration, not just the evidence.
 
 ## Bonus post 2 — social (X / LinkedIn)
 
-> Built annaconda for the All Things Agentic Hackathon: a live purple-team
+> Built annaconda for the All Things Agentic project-sprint: a live purple-team
 > forensics agent where the AI investigates and explains — but never decides.
 > The verdict is sealed by a deterministic engine before any model runs, so a
 > prompt injection in the evidence can fool the narrator (watch Gemma call a
 > compromised host "benign") while the sealed verdict stays MALICE, same hash.
 > Two Gemini agents, Vertex AI, Cloud Run, Firestore. Reproducible bit-for-bit.
-> [live link] [repo link] #<confirm-hackathon-hashtag>
+> [live link] [repo link] #<confirm-project-sprint-hashtag>
 
 (Attach a 20–30s clip of the injection demo: naive narrator says benign, sealed
 seal says MALICE_HIGH, hashes match on replay.)

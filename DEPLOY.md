@@ -13,7 +13,7 @@ This is the deployed backend the demo video shows running on Google Cloud.
 - The verdict is sealed by the deterministic core, never by Gemini. Swapping
   the model changes only the narration.
 
-Three mandatory hackathon boxes, all checked: Gemini 3.5+ (Vertex AI), a
+Three mandatory project-sprint boxes, all checked: Gemini 3.5+ (Vertex AI), a
 Google Agent Framework (ADK), and a Google Cloud service (Cloud Run).
 
 ## Prerequisites
@@ -48,6 +48,22 @@ gcloud run deploy vigia-live \
 GOOGLE_GENAI_USE_VERTEXAI=TRUE,GOOGLE_CLOUD_LOCATION=global \
   --project vigia-497422
 ```
+
+### Visual demo without paid agent execution
+
+For a showcase-only deployment, set `VIGIA_DEMO_ONLY=true`. The service still
+serves every visual page and deterministic `scripted` replay, but refuses
+model-backed routes, autonomous cycles, and `/tasks/sweep` with an explicit
+503. This is also the default in the repository `Dockerfile`, so a forgotten
+Cloud Scheduler cannot create Vertex or Gemini charges.
+
+```bash
+gcloud run services update vigia-live --region us-central1 \
+  --update-env-vars VIGIA_DEMO_ONLY=true --project vigia-497422
+```
+
+Confirm `/health` reports `"demo_only": true`,
+`"agent_mode": "disabled"`, and `"autonomous_scheduling": "disabled"`.
 
 ### Gotcha: `GOOGLE_CLOUD_PROJECT` is not set for you
 
