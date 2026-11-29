@@ -429,6 +429,49 @@ ANNACONDA_BASE_URL=http://127.0.0.1:8080 python3 -m service.mcp_server
 Registered in the [cuartel](https://github.com/annatchijova/cuartel) MCP
 registry for Claude Code / Codex / OpenCode.
 
+### MCP investigator (standalone, any model)
+
+`service/mcp_investigator.py` is a **separate capability plane** that can
+investigate: it collects evidence windows and seals verdicts into a case's
+chain. It needs **no HTTP service, no Google package and no network** — a
+local stdio process — so any MCP-capable client, and therefore any language
+model, can drive an investigation. The read-only bridge above stays read-only;
+the two are separate servers because most MCP clients grant permission per
+server, and a client trusted to read should not thereby be trusted to seal.
+
+The model chooses *what to investigate* (which curated hunts, and why) and puts
+the sealed result into words. It cannot pass a score, a state, a technique or a
+hash to any tool, cannot author a query, and cannot pick the case, examiner,
+department or evidence source — those are fixed by the operator at start-up.
+The gate, the chain continuation and the run loop are the same code the HTTP
+service seals through (`agent/investigation.py`); a test pins that the same
+evidence sealed through either path yields the same entry hash.
+
+```bash
+pip install mcp                       # the only third-party package it needs
+python3 -m service.mcp_investigator \
+  --case-dir ./cases --case-id CASE-001 --examiner-id <you> \
+  --department forensics \
+  --evidence-dir tests/fixtures/attack \
+  --hostname WIN11-VICTIM --client-id C.demo01 \
+  --time-base 2026-08-12T14:10:00Z    # reproducible windows on replay
+```
+
+Every setting can also come from the environment (`ANNACONDA_CASE_DIR`,
+`ANNACONDA_CASE_ID`, `ANNACONDA_EXAMINER_ID`, `ANNACONDA_DEPARTMENT`,
+`ANNACONDA_EVIDENCE_DIR`, `ANNACONDA_HOSTNAME`, `ANNACONDA_CLIENT_ID`,
+`ANNACONDA_TIME_BASE`, `ANNACONDA_WORK_DIR`). Tools: `list_available_hunts`,
+`run_hunt`, `adjudicate`, `synthesize_detection`, `verify_chain`.
+
+Cases persist in `FileCaseStore` (one JSON document per case, atomic writes),
+which re-verifies the sealed verdict chain and the mission memory every time a
+case is loaded and refuses one that does not verify. The same backend is
+available to the HTTP service with `VIGIA_CASE_BACKEND=file
+VIGIA_CASE_DIR=<dir>`, for running it durably without Firestore.
+
+What this plane does **not** guarantee is listed under
+[Honest limitations](#honest-limitations).
+
 ## Tech stack
 
 Python 3.12 · FastAPI on Cloud Run · Google ADK · Gemini 3.5 via Vertex AI ·
@@ -444,6 +487,21 @@ floats, no black-box dependencies in any sealed value.
   [Live telemetry](#live-telemetry-how-evidence-gets-in).
 - Firestore persistence is per-case; the app is a single Cloud Run instance for
   the demo. Multi-instance sharing works through Firestore.
+- **MCP investigator.** Identity is *asserted*: the department comes from the
+  operator's command line, not from a verified token, and is recorded as
+  asserted in the case's audit trail. The narration the client's model writes
+  back to its user never passes through this process, so `hallucination_guard`
+  cannot police it; every adjudication returns the sealed state and entry hash
+  so any claim can be checked against the seal. Evidence is replayed from a
+  collected directory; a live Velociraptor transport is not wired into this
+  server yet. The per-case lock that keeps two investigator processes off one
+  chain uses POSIX `flock` and degrades, with a warning, where `fcntl` is
+  absent (Windows). A `FileCaseStore` document truncated back to an earlier,
+  valid state cannot be detected from the file alone — the limit of any
+  self-contained chain without an external anchor for its head. The catalog's
+  residency rule names the cloud deployment's region; it says nothing about
+  where a local process runs. Tool-calling quality varies by model: a weak one
+  may stop before adjudicating, which leaves no seal — never a false verdict.
 - An `ABSTAIN` verdict is a first-class, honest outcome, not a failure — a
   defensible "I cannot conclude" beats a confident wrong answer.
 - A sealed verdict certifies *reproducible adjudication of the collected

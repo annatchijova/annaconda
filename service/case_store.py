@@ -8,6 +8,8 @@ unbroken sealed record from its first window.
 
 Two backends, with honest degradation:
 - FirestoreCaseStore: durable, shared across instances (production).
+- FileCaseStore: durable, stdlib-only, one verified JSON document per case
+  (VIGIA_CASE_BACKEND=file, VIGIA_CASE_DIR=...) — for running without Google.
 - MemoryCaseStore: in-process fallback used when Firestore is unavailable.
 
 The active backend is reported (health endpoint, UI) — the service never
@@ -16,16 +18,21 @@ pretends data is durable when it is not.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from agent.mission import (
     load_mission, new_mission, note_open_question, resolve_open_question,
+    verify_mission,
 )
-from core.verdict_stream import GENESIS_HASH
+from core.atomic_io import atomic_write_text
+from core.verdict_stream import GENESIS_HASH, verify_stream
 from service.chain_store import (
     ConcurrentModificationError, SegmentedChain, new_index,
 )
@@ -261,7 +268,8 @@ class MemoryCaseStore:
         # Serialize writes to the same case: two concurrent runs must not both
         # extend one sealed chain, which would break it permanently (R3-2). The
         # lock makes each write atomic; _check_continuation rejects the loser.
-        self._lock = threading.Lock()
+        # Re-entrant so a durable subclass can hold it across mutate+persist.
+        self._lock = threading.RLock()
 
     def create_case(self, case_id: str, host: dict, examiner_id: str,
                     demo: bool = False, scenario: str = "benign") -> dict:
@@ -560,12 +568,144 @@ class FirestoreCaseStore:
         return case
 
 
+class CaseIntegrityError(RuntimeError):
+    """A case read from disk does not verify. Raised instead of loading it:
+    a store that served a broken chain would hand the next run a forged tail
+    to seal onto."""
+
+
+# Same shape the HTTP API enforces for case ids; it doubles as the file-name
+# guard here (no path separators, so a case id can never leave the store root).
+_CASE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+class FileCaseStore(MemoryCaseStore):
+    """Durable, stdlib-only case store: one JSON document per case on disk.
+
+    The backend for running without Google — locally, air-gapped, or behind the
+    standalone MCP investigator. It reuses MemoryCaseStore's policy (the same
+    ``_apply_run``, the same ``_check_continuation`` guard against a writer that
+    advanced the chain) and adds two things:
+
+    - every mutation is persisted with ``core.atomic_io`` (tempfile + fsync +
+      os.replace + directory fsync), so a crash never leaves a half-written
+      case where a whole one was;
+    - every case is re-verified when it is read back: the sealed verdict chain
+      (integrity and identity, against the case id and host the document
+      claims) and the mission memory chain. A case that does not verify is
+      refused with ``CaseIntegrityError`` — the store never serves a chain it
+      cannot vouch for.
+
+    Honest scope: the documents are not bounded segments (``chain_store``) the
+    way Firestore's are — a local file has no 1 MiB ceiling, and a whole-file
+    rewrite per mutation is acceptable at single-examiner scale. Concurrency is
+    the in-process lock only; two *processes* writing one case directory are
+    not serialized here (the MCP investigator takes a per-case lock for that).
+    A truncation of the whole file to an earlier valid state is not detectable
+    from the file alone — the same limit any self-contained chain has without
+    an external anchor of its head.
+    """
+
+    backend = "file"
+
+    def __init__(self, root: str | os.PathLike):
+        super().__init__()
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        for path in sorted(self.root.glob("*.json")):
+            case = self._read_verified(path)
+            self._cases[case["case_id"]] = case
+
+    # -- disk ----------------------------------------------------------------
+
+    def _path(self, case_id: str) -> Path:
+        if not isinstance(case_id, str) or not _CASE_ID_RE.match(case_id):
+            raise ValueError(f"invalid case id {case_id!r}: must match "
+                             f"{_CASE_ID_RE.pattern}")
+        return self.root / f"{case_id}.json"
+
+    def _read_verified(self, path: Path) -> dict:
+        try:
+            case = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CaseIntegrityError(f"{path}: unreadable case document "
+                                     f"({exc})") from exc
+        if not isinstance(case, dict) or path.stem != case.get("case_id"):
+            raise CaseIntegrityError(
+                f"{path}: document does not belong to case {path.stem!r}")
+        chain = verify_stream(case.get("entries") or [],
+                              case_id=case["case_id"], host=case.get("host"))
+        if not chain["chain_ok"]:
+            raise CaseIntegrityError(
+                f"case {case['case_id']!r}: sealed verdict chain does not "
+                f"verify: {chain['errors']}")
+        if isinstance(case.get("mission"), dict):
+            memory = verify_mission(case["mission"])
+            if not memory["memory_ok"]:
+                raise CaseIntegrityError(
+                    f"case {case['case_id']!r}: mission memory does not "
+                    f"verify: {memory['errors']}")
+        return case
+
+    def _persist(self, case: dict) -> None:
+        atomic_write_text(
+            str(self._path(case["case_id"])),
+            json.dumps(case, sort_keys=True, ensure_ascii=True, indent=1))
+
+    # -- MemoryCaseStore API, persisted --------------------------------------
+
+    def create_case(self, case_id: str, host: dict, examiner_id: str,
+                    demo: bool = False, scenario: str = "benign") -> dict:
+        path = self._path(case_id)
+        with self._lock:
+            if case_id in self._cases or path.exists():
+                raise ValueError(f"case {case_id!r} already exists")
+            case = super().create_case(case_id, host, examiner_id,
+                                       demo=demo, scenario=scenario)
+            self._persist(case)
+            return case
+
+    def delete_case(self, case_id: str) -> None:
+        with self._lock:
+            super().delete_case(case_id)
+            self._path(case_id).unlink(missing_ok=True)
+
+    def apply_run(self, case_id: str, entries, verdicts, audit) -> dict:
+        with self._lock:
+            case = super().apply_run(case_id, entries, verdicts, audit)
+            self._persist(case)
+            return case
+
+    def save_mission(self, case_id: str, mission: dict) -> None:
+        with self._lock:
+            super().save_mission(case_id, mission)
+            self._persist(self._cases[case_id])
+
+    def apply_cycle(self, case_id: str, entries, verdicts, audit,
+                    mission: dict) -> dict:
+        with self._lock:
+            case = super().apply_cycle(case_id, entries, verdicts, audit,
+                                       mission)
+            self._persist(case)
+            return case
+
+
 def build_case_store():
     """Pick the durable backend when reachable, otherwise degrade to memory
     and say so (never silently lose durability)."""
     if os.environ.get("VIGIA_CASE_BACKEND", "").lower() == "memory":
         log.warning("case store: forced memory backend (VIGIA_CASE_BACKEND=memory)")
         return MemoryCaseStore()
+    if os.environ.get("VIGIA_CASE_BACKEND", "").lower() == "file":
+        # Durable without Google. A missing directory is a configuration
+        # error, not a reason to degrade: the operator asked for durability.
+        # A case that fails verification raises CaseIntegrityError here, at
+        # startup, rather than being served.
+        root = os.environ.get("VIGIA_CASE_DIR")
+        if not root:
+            raise RuntimeError("VIGIA_CASE_BACKEND=file requires VIGIA_CASE_DIR")
+        log.info("case store: file backend active (%s)", root)
+        return FileCaseStore(root)
     project = os.environ.get("GOOGLE_CLOUD_PROJECT")
     if not project:
         log.warning("case store: no GOOGLE_CLOUD_PROJECT — using memory backend")

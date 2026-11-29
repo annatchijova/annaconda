@@ -12,9 +12,10 @@ license = { text = "Apache-2.0" }
 # no black-box dependencies in any sealed value). Keep this list empty unless
 # the addition is confined to the narrative/UX layer.
 dependencies = [
-    # service/mcp_server.py only: a curated read-only MCP bridge over
-    # annaconda's own HTTP API, using stdlib urllib for the HTTP side. Not
-    # part of the decision path.
+    # service/mcp_server.py (read-only bridge over the HTTP API) and
+    # service/mcp_investigator.py (standalone investigator: no service, no
+    # Google). Both import the server class via service/_mcp_compat.py, which
+    # spans the SDK's 1.x -> 2.x rename. Not part of the decision path.
     "mcp>=1.0",
 ]
 
@@ -23,9 +24,10 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 annaconda-mcp = "service.mcp_server:main"
+annaconda-investigate-mcp = "service.mcp_investigator:main"
 
 [tool.setuptools]
-packages = ["core", "sift", "ml", "tools", "pipeline", "inference", "security", "verdict", "scripts_lib", "service"]
+packages = ["agent", "core", "sift", "ml", "tools", "pipeline", "inference", "security", "verdict", "scripts_lib", "service"]
 py-modules = ["vigia_agent", "vigia_scorer", "sift_orchestrator_shim"]
 
 [tool.pytest.ini_options]

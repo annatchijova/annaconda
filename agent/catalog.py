@@ -155,6 +155,19 @@ _CATALOG = {
         "writes_case_memory": True,
         "delegates_to": ["windows-hunter", "persistence-agent", "correlator"],
     },
+    "vigia_mcp_investigator": {
+        "department": "forensics",
+        "purpose": ("Standalone investigator over MCP: any MCP client (and so "
+                    "any model) drives hunts and adjudication on one case, "
+                    "with no service and no Google dependency."),
+        "available_to": ["forensics", "incident-response"],
+        "tools": ["list_available_hunts", "run_hunt", "adjudicate",
+                  "synthesize_detection", "verify_chain"],
+        "data_classes": ["endpoint_telemetry", "persistence_artifacts",
+                         "sealed_verdicts"],
+        "reaches_sealed_core": True,
+        "writes_case_memory": False,
+    },
     "vigia_mentor": {
         "department": "training",
         "purpose": "Teaches junior examiners; read-only, no collection.",

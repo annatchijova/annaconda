@@ -40,8 +40,12 @@ from pydantic import BaseModel, Field
 from agent import autonomy, catalog, principal as principal_mod
 from agent import mission as mem
 from agent.purple_team_agent import model_id
+from agent.investigation import (
+    INVESTIGATOR_AGENT, INVESTIGATOR_DATA_CLASSES, InvestigationError,
+    default_hunt_groups, run_hunt_groups, session_for_case,
+)
 from agent.tools import PurpleTeamSession
-from core.verdict_stream import GENESIS_HASH, verify_stream
+from core.verdict_stream import verify_stream
 from ml.nominator import SurprisalNominator, events_from_artifacts
 from service.case_store import build_case_store
 from service.chain_store import ConcurrentModificationError
@@ -316,15 +320,13 @@ def hunts() -> dict:
 
 
 def _run_scripted(session: PurpleTeamSession, hunt_groups: list[list[str]]) -> dict:
-    verdicts = []
-    for group in hunt_groups:
-        summary = session.run_hunt(group, reason="scripted investigation")
-        if "error" in summary:
-            raise HTTPException(status_code=400, detail=summary["error"])
-        verdict = session.adjudicate(summary["window_id"])
-        if "error" in verdict:
-            raise HTTPException(status_code=400, detail=verdict["error"])
-        verdicts.append(verdict)
+    # The run loop is shared policy (agent/investigation.py) so the standalone
+    # MCP investigator seals through exactly the same code; this only maps its
+    # failure onto HTTP.
+    try:
+        verdicts = run_hunt_groups(session, hunt_groups)
+    except InvestigationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"verdicts": verdicts, "narration": None}
 
 
@@ -358,14 +360,7 @@ async def investigate(req: InvestigateRequest, request: Request) -> dict:
     session = _new_session(req.case_id, req.examiner_id, scenario=req.scenario)
 
     if req.mode == "scripted":
-        if req.hunt_groups:
-            groups = req.hunt_groups
-        elif req.scenario == "attack":
-            # pslist + netstat in ONE window so the cross-artifact fracture
-            # (network beacon before its process existed) is in the same case.
-            groups = [["pslist", "netstat"]]
-        else:
-            groups = [["pslist", "netstat"], ["process_creation_evtx"]]
+        groups = req.hunt_groups or default_hunt_groups(req.scenario)
         result = _run_scripted(session, groups)
     else:
         if not req.prompt:
@@ -425,20 +420,14 @@ class CaseInvestigateRequest(BaseModel):
 def _session_for_case(case: dict, scenario: str) -> PurpleTeamSession:
     """Build a session that CONTINUES the case's sealed chain: it starts at the
     case's next sequence number and previous seal, so appending this run keeps
-    the whole case one unbroken tamper-evident record."""
-    entries = case.get("entries", [])
-    start_seq = len(entries)
-    start_prev = entries[-1]["entry_hash"] if entries else GENESIS_HASH
-    return PurpleTeamSession(
-        _transport(scenario),
-        case_id=case["case_id"],
-        host=case.get("host", {}),
-        examiner_id=case["examiner_id"],
+    the whole case one unbroken tamper-evident record. The continuation itself
+    is shared policy (agent/investigation.py); this only picks the demo
+    transport and time base."""
+    return session_for_case(
+        case, _transport(scenario),
         out_dir=Path(mkdtemp(prefix="annaconda-case-")),
         source="replay",
         time_base="2026-08-12T14:10:00Z" if scenario == "attack" else "2026-08-12T14:00:00Z",
-        start_sequence=start_seq,
-        start_prev_hash=start_prev,
     )
 
 
@@ -588,14 +577,7 @@ async def investigate_case(case_id: str, req: CaseInvestigateRequest,
 
     session = _session_for_case(case, req.scenario)
     if req.mode == "scripted":
-        if req.hunt_groups:
-            groups = req.hunt_groups
-        elif req.scenario == "attack":
-            groups = [["pslist", "netstat"]]
-        elif req.scenario == "insufficient":
-            groups = [["pslist"]]
-        else:
-            groups = [["pslist", "netstat"], ["process_creation_evtx"]]
+        groups = req.hunt_groups or default_hunt_groups(req.scenario)
         result = _run_scripted(session, groups)
     else:
         prompt = req.prompt or (
@@ -1028,12 +1010,11 @@ def _authorize(request: Request, agent_name: str, *, claimed: Optional[str],
     return principal
 
 
-# The single-operator investigator's catalog identity: /investigate and
-# /cases/{id}/investigate both drive exactly this tool contract, scripted or
-# agent-driven, so both are authorized as it.
-INVESTIGATOR_AGENT = "vigia_purple_team"
-INVESTIGATOR_DATA_CLASSES = ["endpoint_telemetry", "persistence_artifacts",
-                             "sealed_verdicts"]
+# The single-operator investigator's catalog identity (INVESTIGATOR_AGENT,
+# INVESTIGATOR_DATA_CLASSES) is imported from agent/investigation.py:
+# /investigate and /cases/{id}/investigate both drive exactly this tool
+# contract, scripted or agent-driven, so both are authorized as it — and so is
+# the standalone MCP investigator, from the same definition.
 
 
 @app.post("/cases/{case_id}/cycle")

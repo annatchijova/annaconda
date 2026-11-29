@@ -60,6 +60,13 @@ _APPROVED_MANIFESTS = [
     manifest("vigia_mentor", REGISTRY_VERSION,
              ["explain_mitre_technique", "explain_verdict_state",
               "list_verdict_states", "list_available_hunts", "explain_investigation"]),
+    # The standalone MCP investigator (service/mcp_investigator.py): the
+    # investigator's contract plus the read-only detection synthesizer, driven
+    # by whatever model the MCP client runs. Same rule as every agent here: no
+    # tool takes a score, a state or a hash.
+    manifest("vigia_mcp_investigator", REGISTRY_VERSION,
+             ["list_available_hunts", "run_hunt", "adjudicate",
+              "synthesize_detection", "verify_chain"]),
 ]
 
 APPROVED: dict[str, dict] = {manifest_hash(m): m for m in _APPROVED_MANIFESTS}
