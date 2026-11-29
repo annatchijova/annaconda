@@ -37,7 +37,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from agent import autonomy, catalog, principal as principal_mod
+from agent import autonomy, catalog, llm_provider, principal as principal_mod
 from agent import mission as mem
 from agent.purple_team_agent import model_id
 from agent.tools import PurpleTeamSession
@@ -221,13 +221,24 @@ def _misp_posture() -> str:
     return posture()
 
 
+def _investigator_narrator() -> dict:
+    info = llm_provider.describe()
+    if info.get("provider") == llm_provider.GEMINI:
+        info["backend"] = ("vertex-ai" if os.environ.get(
+            "GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE" else "developer-api")
+    return info
+
+
 @app.get("/health")
 def health() -> dict:
     return {
         "status": "ok",
         "service": "annaconda-live-purple-team",
         "version": app.version,
-        "model": model_id(),
+        # Which model narrates and plans (never decides): Gemini, or an
+        # OpenAI-compatible API. Provider, model and endpoint host only.
+        "llm": llm_provider.describe(),
+        "model": llm_provider.describe().get("model"),
         "vertex_ai": os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE",
         "sealed_verdicts": True,
         "llm_in_decision_path": False,
@@ -251,7 +262,8 @@ def health() -> dict:
         "cases_deferred_last_sweep": _SWEEP_STATE["last_deferred"],
         "sweep_cycle_cap": SWEEP_MAX_CYCLES,
         "escalations_raised": _SWEEP_STATE["escalations_total"],
-        "commander_planner": ("gemini" if autonomy.model_reachable()
+        "commander_planner": (llm_provider.planner_label()
+                              if autonomy.model_reachable()
                               else "deterministic-fallback"),
         "fleet_department": autonomy.COMMANDER_DEPARTMENT,
         # Whether a tasking must present a verified identity, or may assert its
@@ -262,11 +274,7 @@ def health() -> dict:
         "unauthenticated_default_department": principal_mod.default_department(),
         "tracing": tracing_mode(),
         "narrators": {
-            "investigator": {
-                "model": model_id(),
-                "backend": "vertex-ai" if os.environ.get(
-                    "GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE" else "developer-api",
-            },
+            "investigator": _investigator_narrator(),
             "naive_demo": {"model": NAIVE_MODEL, "backend": "developer-api"},
         },
     }
@@ -1225,8 +1233,11 @@ async def consult(req: ConsultRequest) -> dict:
             status_code=503,
             detail=("consult is unavailable: no model is reachable. Set "
                     "GEMINI_API_KEY or GOOGLE_API_KEY (or GOOGLE_CLOUD_PROJECT "
-                    "with GOOGLE_GENAI_USE_VERTEXAI=TRUE). The sealed verdict "
-                    "path does not need one and is unaffected."),
+                    "with GOOGLE_GENAI_USE_VERTEXAI=TRUE), or configure an "
+                    "OpenAI-compatible model (ANNACONDA_LLM_PROVIDER="
+                    "openai-compatible, ANNACONDA_LLM_MODEL, "
+                    "ANNACONDA_LLM_BASE_URL). The sealed verdict path does not "
+                    "need one and is unaffected."),
         )
     from google.genai import types
     runner = _get_consult_runner()

@@ -375,6 +375,36 @@ Without a Gemini key the deterministic paths still work (scripted
 investigations, sealing, replay); only the agent narration needs the model.
 Without Firestore credentials the case store degrades to in-memory and says so.
 
+### With a model other than Gemini
+
+The agents (investigator, fleet specialists, commander, mentor) can run on any
+server that implements the OpenAI-compatible Chat Completions API with tool
+calling — OpenAI, Ollama, vLLM, llama.cpp's server, LM Studio, OpenRouter,
+Anthropic's OpenAI-compatible endpoint, and others:
+
+```bash
+export ANNACONDA_LLM_PROVIDER=openai-compatible
+export ANNACONDA_LLM_MODEL=llama3.1                    # the name the server expects
+export ANNACONDA_LLM_BASE_URL=http://localhost:11434/v1  # e.g. a local Ollama
+export ANNACONDA_LLM_API_KEY=...                       # only if the server needs one
+uvicorn service.app:app --port 8080
+```
+
+The adapter (`agent/llm_provider.py`) is written on the stdlib and adds no
+dependency; LiteLLM was not used because of its size and recorded supply-chain
+compromise. Plain `http://` is accepted only for loopback hosts, so a key never
+travels in clear. An unknown provider name is refused rather than silently
+falling back to Gemini, and `/health` reports the provider, model and endpoint
+host under `llm` — never the key.
+
+Swapping the model changes the narration, never the seal: a test drives the
+investigator through a scripted model behind a real loopback Chat Completions
+server and checks the sealed entry hash against the same evidence sealed with
+no model at all. The commander records which planner ran (`openai-compatible`,
+`gemini`, or `deterministic-fallback` when the endpoint cannot be reached).
+The prompt-injection demo (`/injection-demo`) stays Gemini-only by design: it
+contrasts two specific Google models.
+
 ### On Google Cloud Run
 
 Full step-by-step (and the one non-obvious gotcha — Gemini 3.x on Vertex is
@@ -444,6 +474,12 @@ floats, no black-box dependencies in any sealed value.
   [Live telemetry](#live-telemetry-how-evidence-gets-in).
 - Firestore persistence is per-case; the app is a single Cloud Run instance for
   the demo. Multi-instance sharing works through Firestore.
+- **Non-Gemini models.** The OpenAI-compatible adapter is non-streaming and
+  sends text and tool calls only (no images or thinking blocks). Tool-calling
+  quality depends on the model: a weak one may stop before adjudicating, which
+  leaves no seal — never a false verdict — and the commander then falls back to
+  its deterministic planner on errors, recording why. A malformed tool call is
+  reported back to the agent as an error, never guessed at.
 - An `ABSTAIN` verdict is a first-class, honest outcome, not a failure — a
   defensible "I cannot conclude" beats a confident wrong answer.
 - A sealed verdict certifies *reproducible adjudication of the collected

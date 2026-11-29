@@ -6,21 +6,21 @@ the examiner; the deterministic core, reached only through the adjudicate
 tool, produces the verdict. Swapping the model changes the wording, never the
 verdict — which is exactly the architecture test.
 
-Model: env annaconda_GEMINI_MODEL, default gemini-3.5-flash (meets the project-sprint
-"Gemini 3.5 or newer" requirement; GA, fast, strong at tool-calling).
+Model: chosen by agent/llm_provider.py — Gemini by default (env
+annaconda_GEMINI_MODEL, default gemini-3.5-flash), or any OpenAI-compatible API
+(ANNACONDA_LLM_PROVIDER=openai-compatible). The verdict is the same either way.
 """
 
 from __future__ import annotations
 
-import os
-
+from agent.llm_provider import agent_model, gemini_model_id
 from agent.tools import PurpleTeamSession
-
-DEFAULT_MODEL = "gemini-3.5-flash"
 
 
 def model_id() -> str:
-    return os.environ.get("annaconda_GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    """The Gemini model id (kept for the Gemini-only narration demo and for
+    existing callers). Agents get their model from ``agent_model()``."""
+    return gemini_model_id()
 
 
 INSTRUCTION = """\
@@ -78,7 +78,7 @@ def build_agent(session: PurpleTeamSession, *, model: str | None = None):
                      [t.__name__ for t in tools])
     return Agent(
         name="vigia_purple_team",
-        model=model or model_id(),
+        model=agent_model(model),
         description=(
             "Autonomous purple-team forensic investigator: drives live "
             "Velociraptor hunts and explains sealed, deterministic verdicts."
