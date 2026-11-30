@@ -8,8 +8,10 @@ arrived in a request body — anybody could type `forensics`.
 This module resolves the *principal* behind a tasking and, crucially, records
 how confident we are about it:
 
-    authenticated  a Google identity token was presented and verified, and its
-                   subject maps to a department in the deployment's roster
+    authenticated  an identity token was presented and verified — from Google,
+                   or from any OpenID Connect issuer the deployment trusts
+                   (agent/oidc.py) — and its subject maps to a department in
+                   the deployment's roster
     asserted       the department was claimed with no verified identity
 
 Both are allowed to run by default, because the public demo has no identity
@@ -80,24 +82,36 @@ def require_authenticated() -> bool:
 
 
 def _roster() -> dict:
-    """email -> department, from ``VIGIA_DEPARTMENT_ROSTER``.
+    """identity -> department, from ``VIGIA_DEPARTMENT_ROSTER``.
 
-    Format: ``someone@example.com:forensics,sa@project.iam...:incident-response``
-    Kept in the environment rather than in code so a deployment's roster is not
-    a source change — and so this repo carries no real identities.
+    Two kinds of entry, comma-separated, each ending in ``:department``:
+
+    - ``someone@example.com:forensics`` — a verified email. Honoured only when
+      the token proves the email (see ``verify_identity``).
+    - ``https://idp.example.org/realms/dfir|<sub>:incident-response`` — an
+      issuer and its subject. ``sub`` is stable and unique per issuer, so this
+      survives an email being reassigned.
+
+    The department is taken after the *last* colon, because an issuer URL has
+    one of its own. Kept in the environment rather than in code so a
+    deployment's roster is not a source change — and so this repo carries no
+    real identities.
     """
     raw = os.environ.get(ROSTER_ENV, "").strip()
     roster = {}
     for pair in raw.split(","):
         if not pair.strip():
             continue
-        email, _, dept = pair.partition(":")
-        email, dept = email.strip().lower(), dept.strip().lower()
-        if email and dept in catalog.DEPARTMENTS:
-            roster[email] = dept
-        elif email:
+        ident, _, dept = pair.rpartition(":")
+        ident, dept = ident.strip(), dept.strip().lower()
+        # Emails compare case-insensitively; an issuer|sub key is exact.
+        if "|" not in ident:
+            ident = ident.lower()
+        if ident and dept in catalog.DEPARTMENTS:
+            roster[ident] = dept
+        elif ident:
             log.warning("roster entry for %s names unknown department %r — ignored",
-                        email, dept)
+                        ident, dept)
     return roster
 
 
@@ -144,6 +158,56 @@ def verify_identity_token(token: str) -> Optional[str]:
     return str(email).lower()
 
 
+GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
+
+
+def verify_identity(token: str) -> Optional[dict]:
+    """Verify an identity token from any trusted issuer.
+
+    Returns ``{"email": str|None, "iss": str|None, "sub": str|None}`` or None.
+    ``email`` is set only when the issuer *proves* it:
+
+    - a token whose ``iss`` is one of ``VIGIA_OIDC_ISSUERS`` is verified by
+      agent/oidc.py, and its email counts only with an explicit
+      ``email_verified: true`` — many issuers omit the claim, and some let the
+      user choose the address;
+    - every other token goes through ``verify_identity_token``, the Google path,
+      unchanged (Google always states ``email_verified``).
+    """
+    from agent import oidc
+    issuer = oidc.unverified_issuer(token)
+    if issuer and issuer in oidc.configured_issuers():
+        claims = oidc.verify(token)
+        if not claims:
+            return None
+        email = claims.get("email")
+        verified = claims.get("email_verified") is True and isinstance(email, str)
+        return {"email": email.lower() if verified else None,
+                "iss": claims.get("iss"), "sub": claims.get("sub")}
+    email = verify_identity_token(token)
+    if not email:
+        return None
+    return {"email": email, "iss": "https://accounts.google.com", "sub": None}
+
+
+def _roster_department(identity: dict) -> Optional[str]:
+    """issuer|sub first (stable), then a proven email."""
+    roster = _roster()
+    if identity.get("iss") and identity.get("sub"):
+        department = roster.get(f"{identity['iss']}|{identity['sub']}")
+        if department:
+            return department
+    if identity.get("email"):
+        return roster.get(identity["email"])
+    return None
+
+
+def _identity_label(identity: dict) -> str:
+    if identity.get("email"):
+        return identity["email"]
+    return f"{identity.get('iss')}|{identity.get('sub')}"
+
+
 def resolve(*, authorization_header: Optional[str] = None,
             claimed_department: Optional[str] = None,
             default_department: Optional[str] = None) -> dict:
@@ -158,9 +222,10 @@ def resolve(*, authorization_header: Optional[str] = None,
     if authorization_header and authorization_header.lower().startswith("bearer "):
         token = authorization_header.split(" ", 1)[1].strip()
 
-    email = verify_identity_token(token) if token else None
-    if email:
-        department = _roster().get(email)
+    identity = verify_identity(token) if token else None
+    if identity:
+        email = _identity_label(identity)
+        department = _roster_department(identity)
         if department:
             return {"department": department, "identity": email,
                     "authenticated": True, "how": "verified identity token"}

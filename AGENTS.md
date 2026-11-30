@@ -91,9 +91,10 @@ agent/
   purple_team_agent.py  the investigator (human-driven hunt loop)
   consult_agent.py   the mentor (read-only, teaches junior examiners)
   mission.py         tamper-evident mission memory + per-case self-scheduling (is_due)
+  principal.py       identity: verified token (Google or any OIDC issuer) vs asserted department
+  oidc.py            OpenID Connect token verification (PyJWT/cryptography), off the sealed path
   llm_provider.py    which model narrates/plans: Gemini, or any OpenAI-compatible
                      API via a stdlib ADK adapter (never touches a sealed value)
-  principal.py       identity: verified Google token vs asserted department
   catalog.py         the gate: who may task what, over which data class, in which region
   registry.py        sealed agent registry (refuses agents whose manifest hash isn't approved)
 tests/               24 suites; determinism, attack scenario, commander loop, principal, tracing, ...

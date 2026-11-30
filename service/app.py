@@ -38,7 +38,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from agent import autonomy, catalog, llm_provider, principal as principal_mod
+from agent import autonomy, catalog, llm_provider, oidc, principal as principal_mod
 from agent import mission as mem
 from agent.purple_team_agent import model_id
 from agent.tools import PurpleTeamSession
@@ -272,6 +272,15 @@ def health() -> dict:
         # Whether a tasking must present a verified identity, or may assert its
         # department. The demo asserts; the record always says which.
         "requires_authenticated_principal": principal_mod.require_authenticated(),
+        # Which issuers' identity tokens can authenticate a principal: any
+        # configured OpenID Connect issuer, plus Google's (always routed through
+        # its own verifier). Issuer URLs only — nothing secret.
+        "identity_issuers": {
+            "oidc": oidc.configured_issuers(),
+            "google": True,
+            "audience_configured": bool(
+                os.environ.get(oidc.AUDIENCE_ENV, "").strip()),
+        },
         # What an unauthenticated caller is treated as. Stated, because it is a
         # posture: on this demo it is the department cleared for every agent.
         "unauthenticated_default_department": principal_mod.default_department(),

@@ -339,13 +339,32 @@ adjudication request is refused, because adjudication belongs to forensics,
 while the collection the SOC *is* cleared for proceeds.
 
 A gate is only as good as the identity in front of it, so every tasking
-resolves a principal (`agent/principal.py`): a presented Google identity token
-is verified and mapped to a department, and it wins over whatever the request
-claims — a SOC token cannot run as forensics. With no verified identity the
+resolves a principal (`agent/principal.py`): a presented identity token — from
+Google, or from any OpenID Connect issuer the deployment lists (Keycloak,
+Authentik, Entra ID, Okta, ...) — is verified and mapped to a department, and
+it wins over whatever the request claims — a SOC token cannot run as
+forensics. With no verified identity the
 department is **asserted**, and that fact is sealed into the case's journal
 beside it, so a record answers "who ran this cycle, and was that verified".
 `VIGIA_REQUIRE_AUTHENTICATED_PRINCIPAL=true` refuses asserted principals
 outright; `/health` reports which posture is live.
+
+Identity without Google (`agent/oidc.py`):
+
+```bash
+export VIGIA_EXPECTED_AUDIENCE=https://annaconda.example.org   # required
+export VIGIA_OIDC_ISSUERS=https://idp.example.org/realms/dfir  # comma-separated
+# optional, per issuer, for air-gapped or pinned keys (else OIDC discovery):
+export VIGIA_OIDC_JWKS_FILES=https://idp.example.org/realms/dfir=/etc/annaconda/idp.jwks.json
+export VIGIA_DEPARTMENT_ROSTER='https://idp.example.org/realms/dfir|<sub>:forensics,analyst@example.org:soc'
+export VIGIA_REQUIRE_AUTHENTICATED_PRINCIPAL=true
+```
+
+A roster entry is either an `issuer|sub` pair (stable; survives an email being
+reassigned) or an email, which an OIDC token can match only with an explicit
+`email_verified: true`. Only RS256 and ES256 are accepted (never `none` or
+HMAC), `iss`/`aud`/`exp`/`sub` are required, keys come from https discovery or
+a local file, and any verification failure leaves the principal asserted.
 
 The full compliance posture, including what the residency rule does **not**
 cover, is in [docs/COMPLIANCE.md](docs/COMPLIANCE.md).
