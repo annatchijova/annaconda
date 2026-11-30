@@ -187,9 +187,11 @@ function renderCycle(body){
       ` That is the fleet pacing itself, not an error.</p>`;
     return;
   }
-  const planner = c.planner === "gemini"
-    ? `<span class="ok">Gemini commander</span>`
-    : `<span class="mono">deterministic fallback</span> <span class="dt">(no model reachable — this is the rule-based planner, not agent reasoning)</span>`;
+  const planner = c.planner === "deterministic-fallback"
+    ? `<span class="mono">deterministic fallback</span> <span class="dt">(no model reachable — this is the rule-based planner, not agent reasoning)</span>`
+    : c.planner === "gemini"
+      ? `<span class="ok">Gemini commander</span>`
+      : `<span class="ok">${esc(c.planner)} commander</span>`;
   const steps = c.fleet_log.map(e => `
     <div class="step">
       <span class="role ${roleClass(e.role, e.action)}">${esc(e.role)}</span>
