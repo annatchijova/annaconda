@@ -348,3 +348,12 @@ def test_malformed_tool_arguments_are_an_error_not_a_guess():
             "name": "adjudicate", "arguments": "{not json"}}]}}]})
     assert resp.error_code == "MALFORMED_FUNCTION_CALL"
     assert resp.content is None
+
+
+@pytest.mark.parametrize("arguments", [7, ["not", "an", "object"]])
+def test_non_mapping_tool_arguments_are_an_error_not_a_crash(arguments):
+    resp = llm_provider.to_llm_response({"choices": [{"finish_reason": "tool_calls",
+        "message": {"tool_calls": [{"id": "x", "type": "function", "function": {
+            "name": "adjudicate", "arguments": arguments}}]}}]})
+    assert resp.error_code == "MALFORMED_FUNCTION_CALL"
+    assert resp.content is None

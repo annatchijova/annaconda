@@ -352,7 +352,7 @@ def to_llm_response(body: dict):
             args = json.loads(raw) if isinstance(raw, str) else dict(raw)
             if not isinstance(args, dict):
                 raise ValueError("arguments are not a JSON object")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             return LlmResponse(
                 error_code="MALFORMED_FUNCTION_CALL",
                 error_message=f"tool call {fn.get('name')!r} had invalid "
