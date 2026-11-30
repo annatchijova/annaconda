@@ -208,8 +208,10 @@ but it is not done here and should not be claimed.
   It stops a hammer; it is not a quota system.
 - **Authentication.** The catalog gate is only as good as the identity in front
   of it, so `agent/principal.py` resolves one on every tasking and names its
-  confidence. A presented Google identity token is verified and mapped to a
-  department through the deployment's roster (`VIGIA_DEPARTMENT_ROSTER`); a
+  confidence. A presented identity token — Google's, or one from any OpenID
+  Connect issuer listed in `VIGIA_OIDC_ISSUERS` (`agent/oidc.py`) — is verified
+  and mapped to a department through the deployment's roster
+  (`VIGIA_DEPARTMENT_ROSTER`, by verified email or by `issuer|sub`); a
   verified identity wins over whatever the request claims, so a caller cannot
   present a SOC token and ask to run as forensics. With no verified identity
   the department is **asserted**, and the principal — department, identity,
@@ -229,7 +231,17 @@ but it is not done here and should not be claimed.
   `VIGIA_REQUIRE_AUTHENTICATED_PRINCIPAL=true` and an asserted principal is
   refused with 403. `/health` reports which posture is live. What remains
   genuinely undone is the identity provider itself — a real deployment puts
-  Cloud Run IAM or an IAP in front and populates the roster.
+  Cloud Run IAM or an IAP in front, or its own OpenID Connect issuer, and
+  populates the roster.
+
+  For an OpenID Connect issuer other than Google, an email counts only with an
+  explicit `email_verified: true` (Google always states it; many issuers do
+  not, and some let users choose the address). Only RS256 and ES256 are
+  accepted, the key type must match the algorithm, `iss`/`aud`/`exp`/`sub` are
+  required, and keys come from https discovery (whose document must name the
+  same issuer) or a pinned local JWKS file. PyJWT enforces the same algorithm
+  and key-type rules independently, so each rule has two layers; tests pin
+  that the explicit layer is the one that fires.
 - **Gemini's own behaviour is not tested here.** The ADK loop is —
   `tests/test_commander_loop.py` runs it end to end against a scripted
   `BaseLlm` that reads real tool results from the transcript, so tool
