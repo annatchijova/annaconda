@@ -58,7 +58,9 @@ uvicorn service.app:app --port 8080    # http://localhost:8080
 ```
 
 Without a Gemini key the deterministic paths still work (scripted investigations,
-sealing, replay); only the agent narration needs the model. Without Firestore
+sealing, replay); only the agent narration needs the model. To use a model other
+than Gemini, set `ANNACONDA_LLM_PROVIDER=openai-compatible` with
+`ANNACONDA_LLM_MODEL` and `ANNACONDA_LLM_BASE_URL` (see README). Without Firestore
 credentials the case store degrades to in-memory and reports it on `/health`.
 
 ```bash
@@ -91,6 +93,8 @@ agent/
   mission.py         tamper-evident mission memory + per-case self-scheduling (is_due)
   principal.py       identity: verified token (Google or any OIDC issuer) vs asserted department
   oidc.py            OpenID Connect token verification (PyJWT/cryptography), off the sealed path
+  llm_provider.py    which model narrates/plans: Gemini, or any OpenAI-compatible
+                     API via a stdlib ADK adapter (never touches a sealed value)
   catalog.py         the gate: who may task what, over which data class, in which region
   registry.py        sealed agent registry (refuses agents whose manifest hash isn't approved)
 tests/               24 suites; determinism, attack scenario, commander loop, principal, tracing, ...

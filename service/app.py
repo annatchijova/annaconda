@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -37,7 +38,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from agent import autonomy, catalog, oidc, principal as principal_mod
+from agent import autonomy, catalog, llm_provider, oidc, principal as principal_mod
 from agent import mission as mem
 from agent.purple_team_agent import model_id
 from agent.tools import PurpleTeamSession
@@ -221,13 +222,24 @@ def _misp_posture() -> str:
     return posture()
 
 
+def _investigator_narrator() -> dict:
+    info = llm_provider.describe()
+    if info.get("provider") == llm_provider.GEMINI:
+        info["backend"] = ("vertex-ai" if os.environ.get(
+            "GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE" else "developer-api")
+    return info
+
+
 @app.get("/health")
 def health() -> dict:
     return {
         "status": "ok",
         "service": "annaconda-live-purple-team",
         "version": app.version,
-        "model": model_id(),
+        # Which model narrates and plans (never decides): Gemini, or an
+        # OpenAI-compatible API. Provider, model and endpoint host only.
+        "llm": llm_provider.describe(),
+        "model": llm_provider.describe().get("model"),
         "vertex_ai": os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE",
         "sealed_verdicts": True,
         "llm_in_decision_path": False,
@@ -242,6 +254,8 @@ def health() -> dict:
         # Downstream of the seal; a delivery failure never discards a verdict.
         "secops_push": _SECOPS.posture(),
         "autonomous_sweeps": _SWEEP_STATE["count"],
+        # What each sweep seals as its wake-up (operator-set, see _sweep_trigger).
+        "sweep_trigger": _sweep_trigger_posture(),
         "last_sweep_utc": _SWEEP_STATE["last_utc"],
         # The fleet's unattended work: cycles are agent-driven, sweeps are only
         # the wake-ups. Most wake-ups should skip most cases.
@@ -251,7 +265,8 @@ def health() -> dict:
         "cases_deferred_last_sweep": _SWEEP_STATE["last_deferred"],
         "sweep_cycle_cap": SWEEP_MAX_CYCLES,
         "escalations_raised": _SWEEP_STATE["escalations_total"],
-        "commander_planner": ("gemini" if autonomy.model_reachable()
+        "commander_planner": (llm_provider.planner_label()
+                              if autonomy.model_reachable()
                               else "deterministic-fallback"),
         "fleet_department": autonomy.COMMANDER_DEPARTMENT,
         # Whether a tasking must present a verified identity, or may assert its
@@ -271,11 +286,7 @@ def health() -> dict:
         "unauthenticated_default_department": principal_mod.default_department(),
         "tracing": tracing_mode(),
         "narrators": {
-            "investigator": {
-                "model": model_id(),
-                "backend": "vertex-ai" if os.environ.get(
-                    "GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE" else "developer-api",
-            },
+            "investigator": _investigator_narrator(),
             "naive_demo": {"model": NAIVE_MODEL, "backend": "developer-api"},
         },
     }
@@ -883,12 +894,42 @@ async def _run_cycle_on_case(case: dict, *, department: str, trigger: str,
     return result
 
 
+_SWEEP_TRIGGER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+def _sweep_trigger_posture() -> str:
+    try:
+        return _sweep_trigger()
+    except HTTPException:
+        return "misconfigured"
+
+
+def _sweep_trigger() -> str:
+    """What woke the fleet, as sealed into each cycle's journal entry.
+
+    Set by the operator (``VIGIA_SWEEP_TRIGGER``), never by the caller: the
+    value is written into a sealed record, so whoever can POST a sweep must not
+    choose its text. Defaults to ``cloud-scheduler`` — the deployed wake-up —
+    so existing records keep their meaning; a local cron or systemd timer sets
+    ``cron`` / ``systemd-timer`` and the record stops claiming a Cloud
+    Scheduler that never fired. A malformed value is refused (503), not
+    rewritten to the default."""
+    value = os.environ.get("VIGIA_SWEEP_TRIGGER", "cloud-scheduler").strip()
+    if not _SWEEP_TRIGGER_RE.match(value):
+        raise HTTPException(
+            status_code=503,
+            detail=("VIGIA_SWEEP_TRIGGER must be a short lowercase label "
+                    "(a-z, 0-9, '-'), e.g. cron or systemd-timer"))
+    return value
+
+
 @app.post("/tasks/sweep")
 async def sweep(req: Request) -> dict:
-    """Wake the fleet. Cloud Scheduler publishes to Pub/Sub on a cron; a push
-    subscription delivers here; each case that is *due* gets one autonomous
-    cycle. The body (a Pub/Sub push envelope) is ignored — the trigger is the
-    signal."""
+    """Wake the fleet. On Google Cloud, Cloud Scheduler publishes to Pub/Sub on
+    a cron and a push subscription delivers here; anywhere else, a local cron
+    or systemd timer POSTs here directly. Each case that is *due* gets one
+    autonomous cycle. The body (a Pub/Sub push envelope, or nothing) is
+    ignored — the request is the signal."""
     # A sealed escalation is cheap, but a sweep can run up to SWEEP_MAX_CYCLES
     # paid agentic cycles; rate-limit the wake-up so a public caller cannot spin
     # the fleet at will (red-team R2-1). The cron fires far below this cap.
@@ -899,6 +940,7 @@ async def sweep(req: Request) -> dict:
     # when it is, the cron runs as a verified identity like any operator. When
     # it is not, its department is asserted and every cycle says so.
     principal = _principal_for(req)
+    trigger = _sweep_trigger()
     worked, skipped, deferred = [], [], []
     for row in sorted(_CASE_STORE.list_cases(), key=_sweep_priority):
         cid = row["case_id"]
@@ -918,7 +960,7 @@ async def sweep(req: Request) -> dict:
         try:
             result = await _run_cycle_on_case(
                 case, department=principal["department"],
-                trigger="cloud-scheduler", principal=principal)
+                trigger=trigger, principal=principal)
         except ConcurrentModificationError as exc:
             # Another writer reached this case first. Its work stands; this
             # cycle's is discarded rather than written over the top. The next
@@ -1234,8 +1276,11 @@ async def consult(req: ConsultRequest) -> dict:
             status_code=503,
             detail=("consult is unavailable: no model is reachable. Set "
                     "GEMINI_API_KEY or GOOGLE_API_KEY (or GOOGLE_CLOUD_PROJECT "
-                    "with GOOGLE_GENAI_USE_VERTEXAI=TRUE). The sealed verdict "
-                    "path does not need one and is unaffected."),
+                    "with GOOGLE_GENAI_USE_VERTEXAI=TRUE), or configure an "
+                    "OpenAI-compatible model (ANNACONDA_LLM_PROVIDER="
+                    "openai-compatible, ANNACONDA_LLM_MODEL, "
+                    "ANNACONDA_LLM_BASE_URL). The sealed verdict path does not "
+                    "need one and is unaffected."),
         )
     from google.genai import types
     runner = _get_consult_runner()

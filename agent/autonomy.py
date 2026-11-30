@@ -32,10 +32,9 @@ but it is never reported as agent reasoning.
 from __future__ import annotations
 
 import logging
-import os
 from typing import Optional
 
-from agent import catalog, mission as mem
+from agent import catalog, llm_provider, mission as mem
 from agent._tracing import annotate, span
 from agent.fleet import (
     correlator_tools, dispatcher_tools, persistence_tools, windows_hunter_tools,
@@ -387,7 +386,7 @@ def build_commander(session: PurpleTeamSession, case: dict, mission: dict, *,
                     log_sink: Optional[list] = None, model=None):
     """Build the commander as a real ADK agent, gated by the sealed registry."""
     from google.adk.agents import Agent
-    from agent.purple_team_agent import model_id
+    from agent.llm_provider import agent_model
     from agent.registry import REGISTRY_VERSION, require_approved
 
     tools = commander_tools(session, case, mission, department=department,
@@ -396,7 +395,7 @@ def build_commander(session: PurpleTeamSession, case: dict, mission: dict, *,
                      [t.__name__ for t in tools])
     return Agent(
         name="vigia_fleet_commander",
-        model=model or model_id(),
+        model=agent_model(model),
         description=("annaconda fleet · commander: works a case autonomously, "
                      "tasking the specialists and carrying the investigation's "
                      "memory across cycles."),
@@ -408,11 +407,9 @@ def build_commander(session: PurpleTeamSession, case: dict, mission: dict, *,
 def model_reachable() -> bool:
     """Whether an agent turn can even be attempted. Checked rather than assumed
     so a cron on a machine with no credentials degrades instead of erroring
-    every hour."""
-    if os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE":
-        return bool(os.environ.get("GOOGLE_CLOUD_PROJECT"))
-    return bool(os.environ.get("GEMINI_API_KEY")
-                or os.environ.get("GOOGLE_API_KEY"))
+    every hour. Provider-aware: Gemini credentials, or a complete
+    OpenAI-compatible configuration (agent/llm_provider.py)."""
+    return llm_provider.reachable()
 
 
 def plan_deterministically(session: PurpleTeamSession, case: dict,
@@ -655,7 +652,7 @@ async def run_cycle(session: PurpleTeamSession, case: dict, *,
                 narration = await _run_commander_turn(
                     session, case, mission, department=department,
                     log_sink=events, model=model)
-                planner = "gemini"
+                planner = llm_provider.planner_label(model)
             except Exception as exc:  # noqa: BLE001
                 # An unattended cycle must not die because the model was
                 # unreachable, rate limited, or refused. Fall back, and record
@@ -668,7 +665,7 @@ async def run_cycle(session: PurpleTeamSession, case: dict, *,
                                "action": "agent_turn_failed",
                                "detail": str(exc)})
 
-        if planner != "gemini":
+        if planner == "deterministic-fallback":
             plan_deterministically(session, case, mission,
                                    department=department, log_sink=events)
 

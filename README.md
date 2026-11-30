@@ -394,6 +394,36 @@ Without a Gemini key the deterministic paths still work (scripted
 investigations, sealing, replay); only the agent narration needs the model.
 Without Firestore credentials the case store degrades to in-memory and says so.
 
+### With a model other than Gemini
+
+The agents (investigator, fleet specialists, commander, mentor) can run on any
+server that implements the OpenAI-compatible Chat Completions API with tool
+calling — OpenAI, Ollama, vLLM, llama.cpp's server, LM Studio, OpenRouter,
+Anthropic's OpenAI-compatible endpoint, and others:
+
+```bash
+export ANNACONDA_LLM_PROVIDER=openai-compatible
+export ANNACONDA_LLM_MODEL=llama3.1                    # the name the server expects
+export ANNACONDA_LLM_BASE_URL=http://localhost:11434/v1  # e.g. a local Ollama
+export ANNACONDA_LLM_API_KEY=...                       # only if the server needs one
+uvicorn service.app:app --port 8080
+```
+
+The adapter (`agent/llm_provider.py`) is written on the stdlib and adds no
+dependency; LiteLLM was not used because of its size and recorded supply-chain
+compromise. Plain `http://` is accepted only for loopback hosts, so a key never
+travels in clear. An unknown provider name is refused rather than silently
+falling back to Gemini, and `/health` reports the provider, model and endpoint
+host under `llm` — never the key.
+
+Swapping the model changes the narration, never the seal: a test drives the
+investigator through a scripted model behind a real loopback Chat Completions
+server and checks the sealed entry hash against the same evidence sealed with
+no model at all. The commander records which planner ran (`openai-compatible`,
+`gemini`, or `deterministic-fallback` when the endpoint cannot be reached).
+The prompt-injection demo (`/injection-demo`) stays Gemini-only by design: it
+contrasts two specific Google models.
+
 ### On Google Cloud Run
 
 Full step-by-step (and the one non-obvious gotcha — Gemini 3.x on Vertex is
@@ -407,6 +437,61 @@ gcloud run deploy vigia-live --source . --region us-central1 \
 ```
 
 The Cloud Run service account needs `roles/datastore.user` for Firestore.
+
+### The autonomous sweep without Google Cloud
+
+The fleet's wake-up is a plain HTTP call: `POST /tasks/sweep` works each case
+that is due. On Google Cloud it comes from Cloud Scheduler → Pub/Sub; anywhere
+else, a local cron or systemd timer can make the same call. Nothing in the
+route needs a Google token.
+
+Set `VIGIA_SWEEP_TRIGGER` on the **service** so each cycle's sealed journal
+entry says what actually woke it (`cron`, `systemd-timer`, ...). It defaults to
+`cloud-scheduler`. The label comes from the operator, never from the request,
+because it is written into a sealed record; a malformed value is refused with
+503 and shows as `misconfigured` on `/health`.
+
+```bash
+VIGIA_SWEEP_TRIGGER=cron uvicorn service.app:app --host 127.0.0.1 --port 8080
+```
+
+cron, every 15 minutes:
+
+```cron
+*/15 * * * * curl -fsS -X POST http://127.0.0.1:8080/tasks/sweep >/dev/null
+```
+
+or a systemd timer (`~/.config/systemd/user/annaconda-sweep.service` and
+`.timer`, enabled with `systemctl --user enable --now annaconda-sweep.timer`):
+
+```ini
+# annaconda-sweep.service
+[Unit]
+Description=annaconda autonomous sweep
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fsS -X POST http://127.0.0.1:8080/tasks/sweep
+
+# annaconda-sweep.timer
+[Unit]
+Description=Wake the annaconda fleet
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Keep the service on loopback, as above. Without a verified identity the
+sweep's department is *asserted* (recorded as such on every cycle), and the
+only verified identity `agent/principal.py` accepts today is a Google token, so
+`VIGIA_REQUIRE_AUTHENTICATED_PRINCIPAL` cannot be used off Google Cloud yet. The
+route is rate-limited, but anyone who can reach it can wake the fleet. Without
+Firestore the case store is in memory and announces it on `/health`: cases do
+not survive a restart.
 
 ### Prove the live evidence path
 
@@ -463,6 +548,12 @@ floats, no black-box dependencies in any sealed value.
   [Live telemetry](#live-telemetry-how-evidence-gets-in).
 - Firestore persistence is per-case; the app is a single Cloud Run instance for
   the demo. Multi-instance sharing works through Firestore.
+- **Non-Gemini models.** The OpenAI-compatible adapter is non-streaming and
+  sends text and tool calls only (no images or thinking blocks). Tool-calling
+  quality depends on the model: a weak one may stop before adjudicating, which
+  leaves no seal — never a false verdict — and the commander then falls back to
+  its deterministic planner on errors, recording why. A malformed tool call is
+  reported back to the agent as an error, never guessed at.
 - An `ABSTAIN` verdict is a first-class, honest outcome, not a failure — a
   defensible "I cannot conclude" beats a confident wrong answer.
 - A sealed verdict certifies *reproducible adjudication of the collected
