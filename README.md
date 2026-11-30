@@ -419,6 +419,61 @@ gcloud run deploy vigia-live --source . --region us-central1 \
 
 The Cloud Run service account needs `roles/datastore.user` for Firestore.
 
+### The autonomous sweep without Google Cloud
+
+The fleet's wake-up is a plain HTTP call: `POST /tasks/sweep` works each case
+that is due. On Google Cloud it comes from Cloud Scheduler → Pub/Sub; anywhere
+else, a local cron or systemd timer can make the same call. Nothing in the
+route needs a Google token.
+
+Set `VIGIA_SWEEP_TRIGGER` on the **service** so each cycle's sealed journal
+entry says what actually woke it (`cron`, `systemd-timer`, ...). It defaults to
+`cloud-scheduler`. The label comes from the operator, never from the request,
+because it is written into a sealed record; a malformed value is refused with
+503 and shows as `misconfigured` on `/health`.
+
+```bash
+VIGIA_SWEEP_TRIGGER=cron uvicorn service.app:app --host 127.0.0.1 --port 8080
+```
+
+cron, every 15 minutes:
+
+```cron
+*/15 * * * * curl -fsS -X POST http://127.0.0.1:8080/tasks/sweep >/dev/null
+```
+
+or a systemd timer (`~/.config/systemd/user/annaconda-sweep.service` and
+`.timer`, enabled with `systemctl --user enable --now annaconda-sweep.timer`):
+
+```ini
+# annaconda-sweep.service
+[Unit]
+Description=annaconda autonomous sweep
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fsS -X POST http://127.0.0.1:8080/tasks/sweep
+
+# annaconda-sweep.timer
+[Unit]
+Description=Wake the annaconda fleet
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Keep the service on loopback, as above. Without a verified identity the
+sweep's department is *asserted* (recorded as such on every cycle), and the
+only verified identity `agent/principal.py` accepts today is a Google token, so
+`VIGIA_REQUIRE_AUTHENTICATED_PRINCIPAL` cannot be used off Google Cloud yet. The
+route is rate-limited, but anyone who can reach it can wake the fleet. Without
+Firestore the case store is in memory and announces it on `/health`: cases do
+not survive a restart.
+
 ### Prove the live evidence path
 
 ```bash
