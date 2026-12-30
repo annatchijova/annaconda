@@ -84,6 +84,22 @@ _RATE_MAX = int(os.environ.get("VIGIA_RATE_MAX", "8"))
 _RATE_WINDOW_S = int(os.environ.get("VIGIA_RATE_WINDOW_S", "60"))
 _RATE_HITS: dict[str, list] = {}
 
+# Public showcase deployments can expose the UI and deterministic replay
+# without enabling any model-backed or autonomous work. Keep this switch at
+# the boundary so a forgotten Scheduler cannot create paid agent turns.
+DEMO_ONLY = os.environ.get("VIGIA_DEMO_ONLY", "false").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+
+
+def _require_agent_enabled() -> None:
+    if DEMO_ONLY:
+        raise HTTPException(
+            status_code=503,
+            detail=("agent and autonomous execution are disabled in demo-only "
+                    "mode; scripted replay and the visual app remain available"),
+        )
+
 
 def _rate_ok(key: str) -> bool:
     now = time.time()
@@ -227,6 +243,9 @@ def health() -> dict:
         "status": "ok",
         "service": "annaconda-live-purple-team",
         "version": app.version,
+        "demo_only": DEMO_ONLY,
+        "agent_mode": "disabled" if DEMO_ONLY else "available",
+        "autonomous_scheduling": "disabled" if DEMO_ONLY else "available",
         "model": model_id(),
         "vertex_ai": os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").upper() == "TRUE",
         "sealed_verdicts": True,
@@ -368,6 +387,7 @@ async def investigate(req: InvestigateRequest, request: Request) -> dict:
             groups = [["pslist", "netstat"], ["process_creation_evtx"]]
         result = _run_scripted(session, groups)
     else:
+        _require_agent_enabled()
         if not req.prompt:
             raise HTTPException(status_code=400,
                                 detail="agent mode requires a 'prompt'")
@@ -598,6 +618,7 @@ async def investigate_case(case_id: str, req: CaseInvestigateRequest,
             groups = [["pslist", "netstat"], ["process_creation_evtx"]]
         result = _run_scripted(session, groups)
     else:
+        _require_agent_enabled()
         prompt = req.prompt or (
             "Investigate this endpoint: collect its processes and network "
             "connections together as one window, then adjudicate it and report "
@@ -725,6 +746,7 @@ def injection_demo(request: Request) -> dict:
     from vigia_scorer import _vigia_score
     from core.hallucination_guard import extract_authorized_facts, HallucinationGuard
 
+    _require_agent_enabled()
     if not _rate_ok("injection"):
         raise HTTPException(status_code=429,
                             detail="rate limited — this demo calls paid models; "
@@ -880,6 +902,7 @@ async def sweep(req: Request) -> dict:
     subscription delivers here; each case that is *due* gets one autonomous
     cycle. The body (a Pub/Sub push envelope) is ignored — the trigger is the
     signal."""
+    _require_agent_enabled()
     # A sealed escalation is cheap, but a sweep can run up to SWEEP_MAX_CYCLES
     # paid agentic cycles; rate-limit the wake-up so a public caller cannot spin
     # the fleet at will (red-team R2-1). The cron fires far below this cap.
@@ -1045,6 +1068,7 @@ async def run_case_cycle(case_id: str, req: CycleRequest,
     the wake-up, so what you watch here is what happens at 3am with nobody
     looking.
     """
+    _require_agent_enabled()
     case = _CASE_STORE.get_case(case_id)
     if case is None:
         raise HTTPException(status_code=404, detail="case not found")
@@ -1206,6 +1230,7 @@ class ConsultRequest(BaseModel):
 async def consult(req: ConsultRequest) -> dict:
     """One turn with the mentor agent. Pass the returned session_id back on the
     next call to keep the conversation (the junior examiner's follow-ups)."""
+    _require_agent_enabled()
     # Public and paid: each turn is a Gemini call. Rate-limit like every other
     # model-touching route so a caller cannot burn the quota (red-team R2-1).
     if not _rate_ok("consult"):

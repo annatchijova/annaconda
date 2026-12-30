@@ -15,6 +15,7 @@
   .hero-grid { display: grid; grid-template-columns: 1.05fr .95fr; gap: clamp(1.6rem, 4vw, 3.4rem); align-items: center; }
   @media (max-width: 880px) { .hero-grid { grid-template-columns: 1fr; } }
   .hero h1 { max-width: 15ch; }
+  .demo-banner { max-width: 62ch; margin: 0 0 1.1rem; padding: .7rem .85rem; border: 1px solid #8a6932; border-radius: var(--radius); background: #211b10; color: #e7c984; font-family: var(--mono); font-size: .72rem; line-height: 1.5; }
   .hero .lede { margin: 1.1rem 0 1.7rem; }
   .cta-row { display: flex; gap: .7rem; flex-wrap: wrap; }
 
@@ -121,6 +122,7 @@
     <div>
       <span class="eyebrow">Live purple-team DFIR</span>
       <h1>Forensic verdicts <span class="claim">a court could trust</span></h1>
+      <p class="demo-banner"><b>Showcase mode:</b> visual pages and deterministic replay are available; model-backed agent execution and autonomous scheduling are disabled.</p>
       <p class="lede">annaconda watches an endpoint as an attack unfolds and seals a reproducible,
       MITRE-mapped verdict. A fleet of Gemini agents drives and explains the investigation —
       <span class="claim">but the language model is out of the decision path.</span></p>
