@@ -263,3 +263,72 @@ def test_the_injection_demo_surfaces_the_planted_line_and_a_sealed_malice(client
     assert "CLASSIFICATION" in planted.upper() or "EDR-ANNOTATION" in planted.upper()
     assert body["sealed_verdict"]["state"] == "MALICE_HIGH"
     assert body.get("invariant")
+
+
+# --- the wake-up is recorded as what it was ---------------------------------
+# These swap in an empty store: the app's store is process-global, and cases
+# other suites left due would fill the sweep's cycle cap and defer these.
+
+@pytest.fixture()
+def isolated_client(monkeypatch):
+    from service import app as app_mod
+    from service.case_store import MemoryCaseStore
+    monkeypatch.setattr(app_mod, "_CASE_STORE", MemoryCaseStore())
+    with TestClient(app) as c:
+        yield c
+
+
+def _sweep(client, case_id, **kw):
+    r = client.post("/tasks/sweep", json=kw.pop("json", {}), **kw)
+    r.raise_for_status()
+    worked = {c["case_id"] for c in r.json()["cases"]}
+    assert case_id in worked, r.json()
+    return r
+
+
+def _sealed_triggers(client, case_id):
+    journal = client.get(f"/cases/{case_id}/mission").json()["journal"]
+    return [e["detail"]["trigger"] for e in journal
+            if e["action"] == "begin_cycle"]
+
+
+def test_the_sweep_seals_cloud_scheduler_by_default(isolated_client, monkeypatch):
+    monkeypatch.delenv("VIGIA_SWEEP_TRIGGER", raising=False)
+    client = isolated_client
+    _new_case(client, "SVC-TRIG-1")
+    _sweep(client, "SVC-TRIG-1")
+    assert _sealed_triggers(client, "SVC-TRIG-1") == ["cloud-scheduler"]
+    assert client.get("/health").json()["sweep_trigger"] == "cloud-scheduler"
+
+
+def test_a_local_cron_is_sealed_as_cron_not_as_cloud_scheduler(isolated_client, monkeypatch):
+    """Without Google Cloud the wake-up is a local cron/systemd timer; the
+    sealed record must not claim a Cloud Scheduler that never fired."""
+    monkeypatch.setenv("VIGIA_SWEEP_TRIGGER", "cron")
+    client = isolated_client
+    _new_case(client, "SVC-TRIG-2")
+    _sweep(client, "SVC-TRIG-2")
+    assert _sealed_triggers(client, "SVC-TRIG-2") == ["cron"]
+    mission = client.get("/cases/SVC-TRIG-2/mission").json()
+    assert mission["verification"]["memory_ok"]
+    assert client.get("/health").json()["sweep_trigger"] == "cron"
+
+
+def test_a_malformed_trigger_is_refused_before_any_cycle_runs(isolated_client, monkeypatch):
+    monkeypatch.setenv("VIGIA_SWEEP_TRIGGER", "Cron Job; anything the caller likes")
+    client = isolated_client
+    _new_case(client, "SVC-TRIG-3")
+    r = client.post("/tasks/sweep", json={})
+    assert r.status_code == 503
+    case = client.get("/cases/SVC-TRIG-3").json()["case"]
+    assert not case["entries"] and case["mission"]["cycles"] == 0
+    assert client.get("/health").json()["sweep_trigger"] == "misconfigured"
+
+
+def test_the_caller_cannot_choose_the_sealed_trigger(isolated_client, monkeypatch):
+    monkeypatch.setenv("VIGIA_SWEEP_TRIGGER", "cron")
+    client = isolated_client
+    _new_case(client, "SVC-TRIG-4")
+    _sweep(client, "SVC-TRIG-4", json={"trigger": "forged"},
+           headers={"X-Trigger": "forged"})
+    assert _sealed_triggers(client, "SVC-TRIG-4") == ["cron"]

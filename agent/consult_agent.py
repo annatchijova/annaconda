@@ -14,7 +14,7 @@ with the examiner and the deterministic engine.
 from __future__ import annotations
 
 from agent.consult_tools import ConsultTools
-from agent.purple_team_agent import model_id
+from agent.llm_provider import agent_model
 
 INSTRUCTION = """\
 You are annaconda's mentor: a patient, precise forensic-investigation advisor for \
@@ -66,7 +66,7 @@ def build_consult_agent(tools: ConsultTools, *, model: str | None = None):
                      [t.__name__ for t in tool_list])
     return Agent(
         name="vigia_mentor",
-        model=model or model_id(),
+        model=agent_model(model),
         description=(
             "Mentor for junior forensic examiners: explains DFIR methodology, "
             "MITRE ATT&CK, and annaconda's sealed verdicts. Guides, never decides."
