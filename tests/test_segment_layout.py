@@ -18,12 +18,12 @@ def history(monkeypatch):
     return chain, index, entries, docs
 
 
-def test_rollover_leaves_full_segment_untouched(history):
+def test_rollover_rewrites_only_the_old_tail_and_the_new_segment(history):
     chain, index, entries, docs = history
     chain.collection.write.reset_mock()
-    updated = chain.append_from(index, entries + [{"entry_hash": "4"}], atomic=True)
-    chain.collection.write.assert_called_once()
-    assert chain.collection.write.call_args.args[0] == "entries-000002"
+    updated = chain.append_from(index, entries + [{"entry_hash": "4"}])
+    assert [call.args[0] for call in chain.collection.write.call_args_list] == [
+        "entries-000001", "entries-000002"]
     assert chain.read_all(updated)[:-1] == entries
 
 
@@ -60,7 +60,7 @@ def test_inconsistent_index_is_refused(history, change):
         chain.read_all({**index, **change})
 
 
-def test_direct_retry_clears_uncommitted_suffix_on_rollover(history):
+def test_append_clears_uncommitted_suffix_on_rollover(history):
     chain, index, entries, docs = history
     docs["entries-000001"]["items"].append({"entry_hash": "discard"})
     assert chain.read_all(index) == entries
