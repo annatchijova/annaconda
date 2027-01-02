@@ -79,6 +79,6 @@ def require_approved(name: str, version: str, tool_names) -> str:
 
 def approved_registry() -> list:
     """The published registry: each approved agent with its version and hash."""
-    return [{"name": m["name"], "version": m["version"], "tools": m["tools"],
+    return [{"name": m["name"], "version": m["version"], "tools": list(m["tools"]),
              "manifest_hash": manifest_hash(m)}
             for m in _APPROVED_MANIFESTS]

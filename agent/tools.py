@@ -22,6 +22,7 @@ bound methods are handed to the ADK Agent as tools.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -103,13 +104,18 @@ class PurpleTeamSession:
         self._entries: list[dict] = []
         self.audit_trail: list[dict] = []
 
+    @property
+    def next_adjudication(self) -> int:
+        """Windows are retained in collection order, including pending ones."""
+        return self._seq - len(self._windows) + len(self._entries)
+
     # -- audit -------------------------------------------------------------
 
     def _audit(self, action: str, detail: dict) -> None:
         self.audit_trail.append({
             "seq": len(self.audit_trail),
             "action": action,
-            "detail": detail,
+            "detail": deepcopy(detail),
         })
 
     def _window_span(self) -> tuple[str, str]:
@@ -211,6 +217,11 @@ class PurpleTeamSession:
             return {"error": f"unknown window_id {window_id!r}; "
                              f"run_hunt first, then adjudicate the id it returns"}
 
+        expected = self.next_adjudication
+        if window["sequence"] != expected:
+            return {"error": f"expected window sequence {expected}; "
+                             "adjudicate each window once in collection order"}
+
         # Integrity gate: never adjudicate a window whose seal does not hold.
         if not verify_window(window):
             return {"error": f"window {window_id} failed its seal check — "
@@ -232,7 +243,7 @@ class PurpleTeamSession:
             "verdict_state": entry["verdict"]["state"],
             "score": entry["verdict"]["score"],
             "confidence": entry["verdict"]["confidence"],
-            "mitre_techniques": entry["verdict"]["mitre_techniques"],
+            "mitre_techniques": list(entry["verdict"]["mitre_techniques"]),
             "determinism_level": entry["verdict"]["determinism_level"],
             "entry_hash": entry["entry_hash"],
             "sealed": True,
