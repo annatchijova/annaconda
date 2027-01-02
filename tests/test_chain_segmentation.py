@@ -126,7 +126,7 @@ def store(monkeypatch):
 
 def _entry(i):
     """A sealed stream entry the size real ones run to."""
-    return {"sequence": i, "entry_hash": f"{i:064x}", "prev_entry_hash": f"{i-1:064x}",
+    return {"sequence": i, "entry_hash": f"{i:064x}", "prev_entry_hash": f"{max(0, i-1):064x}",
             "window_hash": f"{i:064x}", "bundle_sha256": f"{i:064x}",
             "verdict": {"state": "MALICE_HIGH", "score": "3/4",
                         "confidence": "9/10", "mitre_techniques": ["T1055.012"],
@@ -513,3 +513,136 @@ def test_a_second_cycle_that_read_current_state_is_accepted(store):
     stored = store.get_case("CONT")["entries"]
     assert [e["sequence"] for e in stored] == [0, 1]
     assert verify_stream(stored)["chain_ok"]
+
+
+@pytest.mark.parametrize("operation", ["recreate", "delete", "advance"])
+def test_commit_rechecks_case_before_writing_segments(store, monkeypatch, operation):
+    """Exercise the transaction callback against a changed document."""
+    from unittest.mock import Mock
+    from google.cloud import firestore
+
+    store.create_case("TX", {"hostname": "original"}, "op")
+    stale = store.get_case("TX")
+    if operation == "delete":
+        store.delete_case("TX")
+    elif operation == "advance":
+        store.apply_run("TX", [], [{"verdict_state": "BENIGN_HIGH"}], [])
+    transaction = Mock()
+    monkeypatch.setattr(store._db, "transaction", lambda: transaction, raising=False)
+    monkeypatch.setattr(firestore, "transactional", lambda callback: callback)
+    original_get = FakeDocument.get
+    monkeypatch.setattr(FakeDocument, "get",
+                        lambda self, transaction=None: original_get(self))
+    with pytest.raises(chain_store.ConcurrentModificationError):
+        if operation == "recreate":
+            store.create_case("TX", {}, "other")
+        else:
+            store._persist(stale)
+    transaction.set.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["memory", "firestore"])
+@pytest.mark.parametrize("change", ["foreign", "journal", "summary", "head"])
+def test_invalid_mission_does_not_replace_committed_state(store, backend, change):
+    from service.case_store import MemoryCaseStore
+    db = MemoryCaseStore() if backend == "memory" else store
+    db.create_case("M", {}, "op")
+    candidate = db.get_case("M")["mission"]
+    mem.add_hypothesis(candidate, actor="op", text="first")
+    if change == "foreign":
+        candidate["case_id"] = "other"
+    elif change == "journal":
+        candidate["journal"][0]["actor"] = "changed"
+    elif change == "summary":
+        candidate["cycles"] = 12
+    else:
+        candidate["memory_head"] = "invalid"
+    before = db.get_case("M")
+    with pytest.raises(chain_store.ConcurrentModificationError):
+        db.save_mission("M", candidate)
+    assert db.get_case("M") == before
+
+
+def test_metadata_only_update_changes_the_commit_version(store):
+    store.create_case("REV", {}, "op")
+    stale = store.get_case("REV")
+    store.apply_run("REV", [], [], [])
+    with pytest.raises(chain_store.ConcurrentModificationError):
+        store._persist(stale)
+    assert store.get_case("REV")["runs"] == 1
+
+
+def test_store_refuses_mixed_case_document(store):
+    store.create_case("HERE", {}, "op")
+    store.fake.docs["cases/HERE"]["case_id"] = "OTHER"
+    with pytest.raises(chain_store.ChainStoreError):
+        store.get_case("HERE")
+
+
+@pytest.mark.parametrize("backend", ["memory", "firestore"])
+@pytest.mark.parametrize("bad", [
+    {"sequence": 3}, {"sequence": True}, {"prev_entry_hash": "wrong"},
+    {"case_id": "another"}, {"entry_hash": None},
+])
+def test_batch_checks_interior_links_before_publication(store, backend, bad):
+    from service.case_store import MemoryCaseStore
+    db = MemoryCaseStore() if backend == "memory" else store
+    before = db.create_case("BATCH", {}, "op")
+    batch = [_entry(0), dict(_entry(1), **bad), _entry(2)]
+    with pytest.raises(chain_store.ConcurrentModificationError):
+        db.apply_run("BATCH", batch, [], [])
+    assert db.get_case("BATCH") == before
+
+
+@pytest.mark.parametrize("operation", ["read", "delete"])
+def test_one_transaction_covers_case_and_all_segments(store, monkeypatch, operation):
+    from google.cloud import firestore
+    from unittest.mock import Mock
+
+    store.create_case("TX", {}, "op")
+    store.apply_run("TX", [_entry(0)], [{"verdict_state": "BENIGN_HIGH"}], [])
+    tx = Mock()
+    factory = Mock(return_value=tx)
+    monkeypatch.setattr(store._db, "transaction", factory, raising=False)
+    monkeypatch.setattr(firestore, "transactional", lambda callback: callback)
+    original = FakeDocument.get
+    reads = []
+
+    def read(ref, transaction=None):
+        assert transaction is tx
+        reads.append(ref._path)
+        return original(ref)
+
+    monkeypatch.setattr(FakeDocument, "get", read)
+    if operation == "read":
+        assert store.get_case("TX")["entries"] == [_entry(0)]
+        assert set(reads) == set(store.fake.docs)
+        factory.assert_called_once_with(read_only=True)
+    else:
+        store.delete_case("TX")
+        assert {call.args[0]._path for call in tx.delete.call_args_list} == set(store.fake.docs)
+        assert len(store.fake.docs) == 3  # no direct writes outside the transaction
+
+
+@pytest.mark.parametrize("backend", ["memory", "firestore"])
+@pytest.mark.parametrize("method", ["apply_run", "save_mission", "apply_cycle"])
+def test_revision_survives_neither_deletion_nor_recreation(store, backend, method):
+    from service.case_store import MemoryCaseStore
+    db = MemoryCaseStore() if backend == "memory" else store
+    old = db.create_case("SAME", {}, "first")
+    db.delete_case("SAME")
+    replacement = db.create_case("SAME", {}, "second")
+    args = {"apply_run": ([], [], []), "save_mission": (old["mission"],),
+            "apply_cycle": ([], [], [], old["mission"])}
+    with pytest.raises(chain_store.ConcurrentModificationError):
+        getattr(db, method)("SAME", *args[method], expected_revision=old["store_revision"])
+    assert db.get_case("SAME") == replacement
+
+
+@pytest.mark.parametrize("field", ["entries", "journal", "audit_trail", "verdicts"])
+def test_versioned_case_cannot_fall_back_to_inline_history(store, field):
+    store.create_case("INDEX", {}, "op")
+    store.apply_run("INDEX", [_entry(0)], [], [])
+    del store.fake.docs["cases/INDEX"]["chain_index"][field]
+    with pytest.raises(chain_store.ChainStoreError):
+        store.get_case("INDEX")

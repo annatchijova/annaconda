@@ -32,14 +32,16 @@ but it is never reported as agent reasoning.
 from __future__ import annotations
 
 import logging
+import re
+from copy import deepcopy
 from typing import Optional
 
 from agent import catalog, llm_provider, mission as mem
 from agent._tracing import annotate, span
-from agent.fleet import (
-    correlator_tools, dispatcher_tools, persistence_tools, windows_hunter_tools,
-)
+from agent.fleet import approved_tools
+from agent.registry import REGISTRY_VERSION, UnapprovedAgentError, require_approved
 from agent.tools import PurpleTeamSession
+from agent.turns import final_text
 
 log = logging.getLogger("annaconda.autonomy")
 
@@ -54,13 +56,13 @@ COMMANDER_NAME = "fleet-commander"
 # class it will touch is fixed here, not chosen by the model.
 _HUNTERS = {
     "windows-hunter": {
-        "tools": windows_hunter_tools,
+        "tool": "survey_running_state",
         "data_classes": ["endpoint_telemetry"],
         "collects": "running processes and their network connections",
         "hunts": ["pslist", "netstat"],
     },
     "persistence-agent": {
-        "tools": persistence_tools,
+        "tool": "survey_persistence",
         "data_classes": ["persistence_artifacts"],
         "collects": "scheduled tasks and process-creation logs",
         "hunts": ["scheduled_tasks", "process_creation_evtx"],
@@ -111,7 +113,7 @@ plainly — do not try to work around it.
 def sealed_verdicts(session: PurpleTeamSession) -> list:
     """What this session actually sealed, read from the investigation's own
     audit trail. The single source for any claim about a verdict."""
-    return [e["detail"] for e in session.audit_trail
+    return [deepcopy(e["detail"]) for e in session.audit_trail
             if e["action"] == "adjudicate" and "verdict_state" in e["detail"]]
 
 
@@ -180,7 +182,14 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
     ``request_adjudication``, each of which asks the catalog for permission
     first — so authority is checked at the boundary, on every call.
     """
+    catalog.authorize(COMMANDER_NAME, department=department, data_classes=["case_memory"])
     events = log_sink if log_sink is not None else []
+
+    def _delegate(role, data_classes):
+        if role not in catalog.publication(COMMANDER_NAME)["delegates_to"]:
+            raise catalog.NotPublishedError(f"commander cannot delegate to {role!r}")
+        catalog.authorize(role, department=department, data_classes=data_classes)
+        return approved_tools(role, session)
 
     def _note(role: str, action: str, **detail):
         events.append({"role": role, "action": action, **detail})
@@ -193,7 +202,7 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
         _note(COMMANDER_NAME, "read_mission_brief",
               cycles_so_far=out["cycles_so_far"],
               open_lines=len(out["open_hypotheses"]))
-        return out
+        return deepcopy(out)
 
     def task_hunter(specialist: str, reason: str) -> dict:
         """Task a collection specialist to freeze a sealed evidence window.
@@ -212,15 +221,14 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
                                               "fleet.department": department,
                                               "fleet.reason": reason}) as sp:
             try:
-                catalog.authorize(specialist, department=department,
-                                  data_classes=spec["data_classes"])
+                tools = _delegate(specialist, spec["data_classes"])
             except PermissionError as exc:
                 annotate(sp, **{"catalog.refused": True,
                                 "catalog.reason": str(exc)})
                 _note(specialist, "refused_by_catalog", detail=str(exc))
                 return {"error": f"catalog refused this tasking: {exc}"}
 
-            summary = spec["tools"](session)[0](reason)
+            summary = tools[spec["tool"]](reason)
             if "error" in summary:
                 annotate(sp, **{"collect.failed": True})
                 _note(specialist, "collect_failed", detail=summary["error"])
@@ -241,19 +249,19 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
                                               "fleet.department": department,
                                               "window.id": window_id}) as sp:
             try:
-                catalog.authorize("correlator", department=department,
-                                  data_classes=["sealed_verdicts"])
+                tools = _delegate("correlator", ["endpoint_telemetry",
+                                                 "persistence_artifacts", "sealed_verdicts"])
             except PermissionError as exc:
                 annotate(sp, **{"catalog.refused": True,
                                 "catalog.reason": str(exc)})
                 _note("correlator", "refused_by_catalog", detail=str(exc))
                 return {"error": f"catalog refused this tasking: {exc}"}
 
-            verdict = correlator_tools(session)[0](window_id)
+            verdict = tools["adjudicate_window"](window_id)
             if "error" in verdict:
                 annotate(sp, **{"adjudicate.failed": True})
                 _note("correlator", "adjudicate_failed", detail=verdict["error"])
-                return verdict
+                return deepcopy(verdict)
             annotate(sp, **{"verdict.state": verdict["verdict_state"],
                             "verdict.sealed": True,
                             "verdict.entry_hash": verdict.get("entry_hash"),
@@ -262,7 +270,7 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
         _note("correlator", "adjudicate", window_id=window_id,
               verdict_state=verdict["verdict_state"],
               mitre_techniques=verdict.get("mitre_techniques", []))
-        return verdict
+        return deepcopy(verdict)
 
     def open_line_of_inquiry(text: str) -> dict:
         """Record a hypothesis you intend to pursue, so a later cycle knows it
@@ -272,7 +280,7 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
         except mem.MissionError as exc:
             return {"error": str(exc)}
         _note(COMMANDER_NAME, "open_line_of_inquiry", id=h["id"], text=h["text"])
-        return h
+        return deepcopy(h)
 
     def settle_line_of_inquiry(hypothesis_id: str, status: str,
                                rationale: str) -> dict:
@@ -287,7 +295,7 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
             return {"error": str(exc)}
         _note(COMMANDER_NAME, "settle_line_of_inquiry", id=h["id"],
               status=h["status"], rationale=h["rationale"])
-        return h
+        return deepcopy(h)
 
     def schedule_next_cycle(action: str, in_hours: int, why: str) -> dict:
         """Set when this case should be worked again and what to do then.
@@ -325,7 +333,7 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
             return {"error": str(exc)}
         _note(COMMANDER_NAME, "schedule_next_cycle", due_utc=plan["due_utc"],
               planned=plan["action"], why=plan["why"])
-        return plan
+        return deepcopy(plan)
 
     def escalate_to_human(why: str, what_to_check: str) -> dict:
         """Hand this case to a human examiner, with the reasoning that made it
@@ -348,7 +356,7 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
               what_to_check=esc["what_to_check"],
               unsupported_by_seal=esc["unsupported_by_seal"],
               unsealed_verdict_claims=esc["unsealed_verdict_claims"])
-        return esc
+        return deepcopy(esc)
 
     def stand_down(rationale: str) -> dict:
         """Stop scheduling autonomous cycles on this case. The sealed record and
@@ -374,11 +382,18 @@ def commander_tools(session: PurpleTeamSession, case: dict, mission: dict,
         except mem.MissionError as exc:
             return {"error": str(exc)}
         _note(COMMANDER_NAME, "stand_down", rationale=sd["rationale"])
-        return sd
+        return deepcopy(sd)
 
-    return [read_mission_brief, task_hunter, request_adjudication,
-            open_line_of_inquiry, settle_line_of_inquiry, schedule_next_cycle,
-            escalate_to_human, stand_down]
+    tools = [read_mission_brief, task_hunter, request_adjudication,
+             open_line_of_inquiry, settle_line_of_inquiry, schedule_next_cycle,
+             escalate_to_human, stand_down]
+    return tools
+
+
+def _approved_commander_tools(session, case, mission, *, department, log_sink):
+    tools = commander_tools(session, case, mission, department=department, log_sink=log_sink)
+    require_approved(COMMANDER_NAME, REGISTRY_VERSION, [t.__name__ for t in tools])
+    return tools
 
 
 def build_commander(session: PurpleTeamSession, case: dict, mission: dict, *,
@@ -387,12 +402,9 @@ def build_commander(session: PurpleTeamSession, case: dict, mission: dict, *,
     """Build the commander as a real ADK agent, gated by the sealed registry."""
     from google.adk.agents import Agent
     from agent.llm_provider import agent_model
-    from agent.registry import REGISTRY_VERSION, require_approved
 
-    tools = commander_tools(session, case, mission, department=department,
-                            log_sink=log_sink)
-    require_approved(COMMANDER_NAME, REGISTRY_VERSION,
-                     [t.__name__ for t in tools])
+    tools = _approved_commander_tools(session, case, mission, department=department,
+                                      log_sink=log_sink)
     return Agent(
         name="vigia_fleet_commander",
         model=agent_model(model),
@@ -424,7 +436,7 @@ def plan_deterministically(session: PurpleTeamSession, case: dict,
     presented as agent reasoning.
     """
     tools = {t.__name__: t for t in
-             commander_tools(session, case, mission, department=department,
+             _approved_commander_tools(session, case, mission, department=department,
                              log_sink=log_sink)}
     brief = tools["read_mission_brief"]()
 
@@ -599,6 +611,45 @@ def raise_unresolved_abstain(session: PurpleTeamSession, case: dict,
     return abstained
 
 
+def _recover_turn(session, case, mission, department, events, start):
+    """Finish frozen work in order through the same catalog-gated tools."""
+    tools = {t.__name__: t for t in _approved_commander_tools(
+        session, case, mission, department=department, log_sink=events)}
+    expected = max(start, session.next_adjudication)
+    for wid, window in session._windows.items():
+        if window["sequence"] < expected:
+            continue
+        outcome = tools["request_adjudication"](wid)
+        if "error" in outcome:
+            mem.note_open_question(
+                mission, actor=COMMANDER_NAME,
+                question="An interrupted collection is still unadjudicated.",
+                what_would_resolve="Review the pending window with an authorized correlator.")
+            break
+    sealed = max(0, session.next_adjudication - start)
+    pending = session._seq - start - sealed
+    mem.record(mission, actor=COMMANDER_NAME, action="interrupted_turn",
+               detail={"sealed": sealed, "pending": pending})
+    events.append({"role": COMMANDER_NAME, "action": "interrupted_turn",
+                   "sealed": sealed, "pending": pending})
+    tools["schedule_next_cycle"]("review interrupted cycle", 1,
+                                 "Model stopped after collection; review recorded work.")
+
+
+def _enforce_final_schedule(mission, events, limit):
+    """A plan made before adjudication must still fit the final sealed record."""
+    plan = mission.get("next_action") or {}
+    if not mission.get("standing_down") and plan.get("in_hours", 0) <= limit:
+        return
+    if mission.get("standing_down"):
+        mission["standing_down"] = None
+        mem.record(mission, actor="engine", action="resume_monitoring",
+                   detail={"reason": "sealed record requires further review"})
+    mem.schedule_next_action(mission, actor="engine", action="re-assess this case",
+                             in_hours=limit, why="The final sealed record requires follow-up.")
+    events.append({"role": "engine", "action": "schedule_corrected", "in_hours": limit})
+
+
 async def run_cycle(session: PurpleTeamSession, case: dict, *,
                     department: str = COMMANDER_DEPARTMENT,
                     trigger: str = "scheduler",
@@ -643,6 +694,7 @@ async def run_cycle(session: PurpleTeamSession, case: dict, *,
         "fleet.department": department,
         "principal.authenticated": bool((principal or {}).get("authenticated")),
     })
+    start = session._seq
     with cycle_span as root:
         # An explicitly supplied model is used whatever the environment says:
         # the credential check exists for the cron on a machine that may have
@@ -653,24 +705,35 @@ async def run_cycle(session: PurpleTeamSession, case: dict, *,
                     session, case, mission, department=department,
                     log_sink=events, model=model)
                 planner = llm_provider.planner_label(model)
+            except (UnapprovedAgentError, PermissionError):
+                # A policy refusal must never be retried as a provider outage.
+                raise
             except Exception as exc:  # noqa: BLE001
                 # An unattended cycle must not die because the model was
                 # unreachable, rate limited, or refused. Fall back, and record
                 # that it fell back — silence would look like agent reasoning.
-                log.warning("commander turn failed on case %s (%s) — falling "
-                            "back to the deterministic planner",
-                            case.get("case_id"), exc)
-                error = str(exc)
+                # Provider exceptions may contain request bodies or credentials.
+                status = re.search(r"\b[45][0-9]{2}\b", str(exc))
+                error = "model turn failed" + (f" ({status[0]})" if status else "")
+                log.warning("commander turn failed on case %s (%s)",
+                            case.get("case_id"), error)
                 events.append({"role": COMMANDER_NAME,
                                "action": "agent_turn_failed",
-                               "detail": str(exc)})
+                               "detail": error})
 
         if planner == "deterministic-fallback":
-            plan_deterministically(session, case, mission,
-                                   department=department, log_sink=events)
+            if session._seq > start:
+                _recover_turn(session, case, mission, department, events, start)
+            else:
+                plan_deterministically(session, case, mission,
+                                       department=department, log_sink=events)
 
         compromised = is_compromised(session, case)
 
+        if compromised:
+            _enforce_final_schedule(mission, events, COMPROMISED_MAX_INTERVAL_H)
+        elif is_unresolved(session, case):
+            _enforce_final_schedule(mission, events, UNRESOLVED_MAX_INTERVAL_H)
         raise_unescalated_malice(session, mission, events)
         raise_unresolved_abstain(session, case, mission, events)
 
@@ -755,11 +818,5 @@ async def _run_commander_turn(session: PurpleTeamSession, case: dict,
         f"watching. Read the mission brief first, then work the case and leave "
         f"it with a decision about its future.")
     message = types.Content(role="user", parts=[types.Part(text=prompt)])
-    narration = []
-    async for event in runner.run_async(
-            user_id="fleet", session_id=case["case_id"], new_message=message):
-        if event.is_final_response() and event.content:
-            for part in event.content.parts or []:
-                if getattr(part, "text", None):
-                    narration.append(part.text)
-    return "".join(narration).strip()
+    return await final_text(runner.run_async(
+        user_id="fleet", session_id=case["case_id"], new_message=message))

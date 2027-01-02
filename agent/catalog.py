@@ -30,6 +30,8 @@ it was not cleared for. See docs/COMPLIANCE.md.
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from agent.registry import REGISTRY_VERSION, manifest, manifest_hash
 
 # Data classes a fleet agent can be cleared for. Least privilege is expressed
@@ -173,7 +175,7 @@ def _entry(name: str) -> dict:
     entry = _CATALOG.get(name)
     if entry is None:
         raise NotPublishedError(f"agent {name!r} is not in the enterprise catalog")
-    return dict(entry, delegates_to=entry.get("delegates_to", []))
+    return deepcopy(dict(entry, delegates_to=entry.get("delegates_to", [])))
 
 
 def publication(name: str) -> dict:

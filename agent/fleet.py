@@ -116,15 +116,21 @@ def contract_names(session: PurpleTeamSession) -> dict:
             for name, spec in FLEET.items()}
 
 
+def approved_tools(name: str, session: PurpleTeamSession) -> dict:
+    """Check the actual functions for both ADK and direct dispatch."""
+    from agent.registry import REGISTRY_VERSION, require_approved
+    tools = FLEET[name]["tools"](session)
+    require_approved(name, REGISTRY_VERSION, [tool.__name__ for tool in tools])
+    return {tool.__name__: tool for tool in tools}
+
+
 def build_specialist(name: str, session: PurpleTeamSession, *, model=None):
     """Build one specialist ADK agent bound to only its disjoint tool contract.
     The sealed registry gates the load: a specialist whose tools do not match its
     approved manifest is refused."""
     from google.adk.agents import Agent
-    from agent.registry import REGISTRY_VERSION, require_approved
     spec = FLEET[name]
-    tools = spec["tools"](session)
-    require_approved(name, REGISTRY_VERSION, [t.__name__ for t in tools])
+    tools = list(approved_tools(name, session).values())
     return Agent(
         name=f"vigia_{name.replace('-', '_')}",
         model=agent_model(model),
@@ -142,8 +148,8 @@ _FLEET_CLEARANCE = {
     "windows-hunter": ["endpoint_telemetry"],
     "persistence-agent": ["persistence_artifacts"],
     "threat-intel": ["external_enrichment"],
-    "correlator": ["sealed_verdicts"],
-    "detection-engineer": ["sealed_verdicts"],
+    "correlator": ["endpoint_telemetry", "persistence_artifacts", "sealed_verdicts"],
+    "detection-engineer": ["endpoint_telemetry", "persistence_artifacts", "sealed_verdicts"],
 }
 
 
@@ -173,12 +179,15 @@ def dispatch_investigation(session: PurpleTeamSession, *,
     ``department`` is who is running it; the catalog refuses a department that
     is not published for every role the dispatch drives."""
     authorize_fleet(department)
-    dispatch = dispatcher_tools(session)[0]
-    hunt_windows = windows_hunter_tools(session)[0]
-    hunt_persistence = persistence_tools(session)[0]
-    enrich = threat_intel_tools(session)[0]
-    synthesize = detection_engineer_tools(session)[0]
-    adjudicate, verify = correlator_tools(session)
+    # Validate the entire dispatch before a single collection starts.
+    tools = {name: approved_tools(name, session) for name in _FLEET_CLEARANCE}
+    dispatch = tools["dispatcher"]["list_hunts"]
+    hunt_windows = tools["windows-hunter"]["survey_running_state"]
+    hunt_persistence = tools["persistence-agent"]["survey_persistence"]
+    enrich = tools["threat-intel"]["enrich_indicators"]
+    synthesize = tools["detection-engineer"]["synthesize_detection"]
+    adjudicate = tools["correlator"]["adjudicate_window"]
+    verify = tools["correlator"]["verify_custody"]
 
     log = []
     with _span("fleet.investigate", **{"case_id": session.case_id}):

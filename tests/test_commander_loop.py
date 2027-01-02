@@ -307,3 +307,32 @@ def test_a_benign_host_can_still_be_stood_down():
     result = _run(_session(BENIGN, "LOOP-BENIGN"), case, plan)
     assert result["standing_down"] is not None
     assert not mem.is_due(case["mission"])
+
+
+class InterruptedAfterHunt(ScriptedModel):
+    async def generate_content_async(self, llm_request, stream=False):
+        if "task_hunter" in _results(llm_request):
+            yield LlmResponse(error_code="UNAVAILABLE", error_message="private detail")
+            return
+        yield _fn_call("task_hunter", {"specialist": "windows-hunter", "reason": "review"})
+
+
+@pytest.mark.parametrize("department", ["incident-response", "soc"])
+def test_real_adk_interruption_preserves_catalog_and_pending_window(department):
+    session = _session()
+    case = _case()
+    result = asyncio.run(autonomy.run_cycle(
+        session, case, model=InterruptedAfterHunt(), department=department))
+    assert result["planner"] == "deterministic-fallback"
+    assert "private detail" not in str(result)
+    assert len(session._windows) == 1
+    if department == "soc":
+        assert not result["verdicts"]
+        assert case["mission"]["open_questions"]
+        assert any(e["action"] == "refused_by_catalog" for e in result["fleet_log"])
+    else:
+        assert len(result["verdicts"]) == 1
+        assert result["verdicts"][0]["sequence"] == 0
+        assert result["escalation"]
+    assert result["next_action"]["in_hours"] == 1
+    assert result["memory"]["memory_ok"]

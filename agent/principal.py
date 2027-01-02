@@ -153,9 +153,9 @@ def verify_identity_token(token: str) -> Optional[str]:
                     "principal as asserted", exc)
         return None
     email = claims.get("email")
-    if not email or not claims.get("email_verified", True):
+    if not isinstance(email, str) or not email.strip() or claims.get("email_verified") is not True:
         return None
-    return str(email).lower()
+    return email.lower()
 
 
 GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
@@ -171,8 +171,8 @@ def verify_identity(token: str) -> Optional[dict]:
       agent/oidc.py, and its email counts only with an explicit
       ``email_verified: true`` — many issuers omit the claim, and some let the
       user choose the address;
-    - every other token goes through ``verify_identity_token``, the Google path,
-      unchanged (Google always states ``email_verified``).
+    - Google issuers and opaque tokens go through the Google verifier.
+      A token naming a different, unconfigured issuer is refused locally.
     """
     from agent import oidc
     issuer = oidc.unverified_issuer(token)
@@ -184,6 +184,8 @@ def verify_identity(token: str) -> Optional[dict]:
         verified = claims.get("email_verified") is True and isinstance(email, str)
         return {"email": email.lower() if verified else None,
                 "iss": claims.get("iss"), "sub": claims.get("sub")}
+    if issuer is not None and issuer not in GOOGLE_ISSUERS:
+        return None
     email = verify_identity_token(token)
     if not email:
         return None
@@ -228,6 +230,7 @@ def resolve(*, authorization_header: Optional[str] = None,
         department = _roster_department(identity)
         if department:
             return {"department": department, "identity": email,
+                    "issuer": identity.get("iss"), "subject": identity.get("sub"),
                     "authenticated": True, "how": "verified identity token"}
         # A real, verified identity this deployment has not rostered used to be
         # refused outright — while the same caller sending NO header at all was

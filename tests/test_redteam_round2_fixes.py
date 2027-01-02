@@ -554,6 +554,7 @@ def test_a7_the_stable_escalation_id_is_reachable_over_http(client):
     case = app_mod._CASE_STORE.get_case("A7")
     mission = mem.attach(case)
     entry = _malice_escalation(mission)
+    app_mod._CASE_STORE.save_mission("A7", mission)
     r = client.post(f"/cases/A7/escalations/{entry['id']}/acknowledge",
                     json={"note": "handled", "examiner_id": "alice"})
     assert r.status_code == 200, r.text
@@ -567,6 +568,7 @@ def test_a7_a_positional_index_still_works(client):
     import service.app as app_mod
     mission = mem.attach(app_mod._CASE_STORE.get_case("A7B"))
     _malice_escalation(mission)
+    app_mod._CASE_STORE.save_mission("A7B", mission)
     r = client.post("/cases/A7B/escalations/0/acknowledge",
                     json={"note": "handled", "examiner_id": "alice"})
     assert r.status_code == 200, r.text
@@ -689,3 +691,16 @@ def test_a8_trimming_the_summary_still_verifies():
         mem.add_hypothesis(mission, actor="c", text=f"line of inquiry {i}")
     assert mission["summarized_away"]["hypotheses"] > 0
     assert mem.verify_mission(mission)["memory_ok"], mem.verify_mission(mission)
+
+
+def test_duplicate_case_returns_conflict_without_loading_history(client, monkeypatch):
+    import service.app as app_mod
+
+    payload = {"case_id": "DUP", "examiner_id": "p"}
+    assert client.post("/cases", json=payload).status_code == 200
+
+    def unexpected_read(case_id):
+        pytest.fail("duplicate detection should not assemble the stored case")
+
+    monkeypatch.setattr(app_mod._CASE_STORE, "get_case", unexpected_read)
+    assert client.post("/cases", json=payload).status_code == 409

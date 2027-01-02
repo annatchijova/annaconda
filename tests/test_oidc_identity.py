@@ -98,7 +98,7 @@ def test_require_authenticated_admits_a_verified_oidc_identity(idp, monkeypatch)
 
 def test_an_unproven_email_does_not_match_the_email_roster(idp, monkeypatch):
     """Many issuers omit email_verified, and some let users pick the address.
-    The Google path's lenient default must not carry over."""
+    Require a literal boolean from every issuer."""
     monkeypatch.setenv("VIGIA_DEPARTMENT_ROSTER", "analyst@example.test:soc")
     for claims in ({"email": "analyst@example.test"},
                    {"email": "analyst@example.test", "email_verified": False},
@@ -120,7 +120,9 @@ def test_claims_that_fail_validation_leave_the_principal_asserted(idp, claims):
     assert p["authenticated"] is False and p["identity"] is None
 
 
-def test_an_unlisted_issuer_is_not_verified_even_if_well_signed(idp):
+def test_an_unlisted_issuer_is_not_verified_even_if_well_signed(idp, monkeypatch):
+    monkeypatch.setattr(pr, "verify_identity_token",
+                        lambda token: pytest.fail("unexpected Google lookup"))
     assert oidc.verify(_token(iss=OTHER_ISS)) is None
     assert _resolve(_token(iss=OTHER_ISS))["authenticated"] is False
 
@@ -270,15 +272,78 @@ def test_the_sweep_runs_as_a_verified_oidc_identity(idp, monkeypatch):
     monkeypatch.setattr(app_mod, "_CASE_STORE", MemoryCaseStore())
     app_mod._RATE_HITS.clear()
     with TestClient(app_mod.app) as client:
-        client.post("/cases", json={"case_id": "OIDC-1", "examiner_id": "e",
-                                    "scenario": "attack"}).raise_for_status()
+        headers = {"Authorization": f"Bearer {_token()}"}
+        client.post("/cases", headers=headers,
+                    json={"case_id": "OIDC-1", "examiner_id": "e",
+                          "scenario": "attack"}).raise_for_status()
         assert client.post("/tasks/sweep", json={}).status_code == 403
         r = client.post("/tasks/sweep", json={},
                         headers={"Authorization": f"Bearer {_token()}"})
         assert r.status_code == 200, r.text
-        journal = client.get("/cases/OIDC-1/mission").json()["journal"]
+        journal = client.get("/cases/OIDC-1/mission", headers=headers).json()["journal"]
         health = client.get("/health").json()
     begin = [e for e in journal if e["action"] == "begin_cycle"]
     assert begin and begin[0]["detail"]["principal"]["authenticated"] is True
     assert begin[0]["detail"]["principal"]["identity"] == f"{ISS}|{SUB}"
     assert health["identity_issuers"]["oidc"] == [ISS]
+
+
+def test_cold_unknown_key_does_not_repeat_discovery(discovered):
+    for _ in range(3):
+        assert oidc.verify(_token(kid="unknown")) is None
+    assert len(discovered["fetches"]) == 2
+
+
+@pytest.mark.parametrize("metadata", [
+    {"use": "enc"}, {"key_ops": ["sign"]}, {"key_ops": "verify"},
+])
+def test_key_usage_must_permit_verification(discovered, metadata):
+    discovered["jwks"]["keys"][0].update(metadata)
+    assert oidc.verify(_token()) is None
+
+
+def test_expired_keys_are_not_reused_during_an_outage(monkeypatch):
+    cache = oidc._KeyCache()
+    clock = [0]
+    loads = []
+
+    def load(issuer):
+        loads.append(issuer)
+        if len(loads) == 2:
+            raise OSError("offline")
+        return {"keys": [{"kid": "one"}]}
+
+    monkeypatch.setattr(oidc, "time", type("Clock", (), {"monotonic": lambda: clock[0]}))
+    monkeypatch.setattr(cache, "_load", load)
+    assert cache.jwk(ISS, "one")
+    clock[0] += oidc.KEY_TTL_S + 1
+    with pytest.raises(OSError):
+        cache.jwk(ISS, "one")
+    assert cache.jwk(ISS, "one") is None
+    assert len(loads) == 2
+    clock[0] += oidc.REFETCH_MIN_INTERVAL_S
+    assert cache.jwk(ISS, "one")
+
+
+def test_one_issuer_does_not_block_another(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    cache = oidc._KeyCache()
+    started, release = Event(), Event()
+
+    def load(issuer):
+        if issuer == ISS:
+            started.set()
+            release.wait(timeout=5)
+        return {"keys": [{"kid": "one"}]}
+
+    monkeypatch.setattr(cache, "_load", load)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(cache.jwk, ISS, "one")
+        try:
+            assert started.wait(timeout=2)
+            assert pool.submit(cache.jwk, OTHER_ISS, "one").result(timeout=2)
+        finally:
+            release.set()
+        assert slow.result()

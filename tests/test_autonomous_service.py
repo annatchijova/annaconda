@@ -188,7 +188,11 @@ def test_acknowledging_an_escalation_that_does_not_exist_is_a_404(client):
 def _force_due(case_id):
     from service.app import _CASE_STORE
     case = _CASE_STORE.get_case(case_id)
-    case["mission"]["next_action"]["due_utc"] = "2020-01-01T00:00:00Z"
+    from datetime import datetime, timezone
+    from agent.mission import schedule_next_action
+    schedule_next_action(case["mission"], actor="test", action="recheck",
+                         in_hours=1, why="due before sweep",
+                         now=datetime(2020, 1, 1, tzinfo=timezone.utc))
     _CASE_STORE.save_mission(case_id, case["mission"])
 
 
@@ -332,3 +336,51 @@ def test_the_caller_cannot_choose_the_sealed_trigger(isolated_client, monkeypatc
     _sweep(client, "SVC-TRIG-4", json={"trigger": "forged"},
            headers={"X-Trigger": "forged"})
     assert _sealed_triggers(client, "SVC-TRIG-4") == ["cron"]
+
+
+def test_recreated_case_cannot_receive_a_previous_cycles_work(client, monkeypatch):
+    from service import app as api
+    from agent import autonomy
+
+    _new_case(client, "REUSED")
+    run = autonomy.run_cycle
+
+    async def replace_after_run(*args, **kwargs):
+        result = await run(*args, **kwargs)
+        api._CASE_STORE.delete_case("REUSED")
+        api._CASE_STORE.create_case("REUSED", {"hostname": "other"}, "second")
+        return result
+
+    monkeypatch.setattr(autonomy, "run_cycle", replace_after_run)
+    response = client.post("/cases/REUSED/cycle", json={})
+    assert response.status_code == 409
+    saved = api._CASE_STORE.get_case("REUSED")
+    assert saved["entries"] == [] and saved["mission"]["journal"] == []
+
+
+def test_sweep_isolates_a_failed_read_and_skips_deferred_histories(client, monkeypatch):
+    from service import app as api
+    from service.case_store import MemoryCaseStore
+    from service.chain_store import ChainStoreError
+
+    db = MemoryCaseStore()
+    monkeypatch.setattr(api, "_CASE_STORE", db)
+    monkeypatch.setattr(api, "SWEEP_MAX_CYCLES", 1)
+    for cid in ["BROKEN", "OK", "WAIT", "DEMO"]:
+        db.create_case(cid, {"hostname": cid}, "op", demo=cid == "DEMO")
+    read = db.get_case
+    reads = []
+
+    def tracked(cid):
+        reads.append(cid)
+        if cid == "BROKEN":
+            raise ChainStoreError("incomplete history")
+        return read(cid)
+
+    monkeypatch.setattr(db, "get_case", tracked)
+    monkeypatch.setattr(api, "_sweep_priority", lambda row:
+                        ["BROKEN", "OK", "WAIT", "DEMO"].index(row["case_id"]))
+    body = client.post("/tasks/sweep", json={}).json()
+    assert body["worked"] == body["skipped"] == body["deferred"] == 1
+    assert body["cases"][0]["case_id"] == "OK"
+    assert "WAIT" not in reads and "DEMO" not in reads
