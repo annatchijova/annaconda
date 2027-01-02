@@ -200,7 +200,7 @@ class SegmentedChain:
                     f"{stored_head[:12]}… — it was minted against state that "
                     f"has since been replaced")
 
-    def append_from(self, index: dict, chain: list, *, atomic: bool = False) -> dict:
+    def append_from(self, index: dict, chain: list) -> dict:
         """Store whatever part of ``chain`` is not yet committed.
 
         Only the segments the new entries land in are written, and each is
@@ -219,11 +219,10 @@ class SegmentedChain:
         updated = plan_appends(index, chain[already:])
         boundaries = updated["boundaries"]
         first_touched = max(0, len(index.get("boundaries") or []) - 1)
-        # On rollover an atomic store cannot have an uncommitted suffix.
-        # Direct stores still rewrite the old tail to clear any failed write.
-        if (atomic and already and first_touched + 1 < len(boundaries)
-                and boundaries[first_touched + 1] == already):
-            first_touched += 1
+        # Always rewrite the old tail, even on a clean rollover. A write that
+        # failed before commits were transactional can have left an uncommitted
+        # suffix there; once the segment becomes interior, read_all refuses it
+        # and the whole case is unreadable. One bounded write buys that safety.
         for number in range(first_touched, len(boundaries)):
             start = boundaries[number]
             end = (boundaries[number + 1] if number + 1 < len(boundaries)
