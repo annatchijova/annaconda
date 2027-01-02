@@ -114,6 +114,10 @@ async function ask(text){
     const r=await fetch("/consult",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({message:text,session_id:SESSION})});
     const data=await r.json();
+    if(!r.ok){
+      if(r.status===404||r.status===503) SESSION=null;
+      throw new Error(typeof data.detail==="string"?data.detail:"Mentor unavailable");
+    }
     SESSION=data.session_id;
     thinking.querySelector(".bubble").innerHTML=fmt(data.answer||"(no answer)");
   }catch(e){

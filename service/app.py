@@ -27,13 +27,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -41,11 +42,14 @@ from pydantic import BaseModel, Field
 from agent import autonomy, catalog, llm_provider, oidc, principal as principal_mod
 from agent import mission as mem
 from agent.purple_team_agent import model_id
+from agent.registry import UnapprovedAgentError
 from agent.tools import PurpleTeamSession
+from agent.turns import final_text
 from core.verdict_stream import GENESIS_HASH, verify_stream
 from ml.nominator import SurprisalNominator, events_from_artifacts
 from service.case_store import build_case_store
 from service.chain_store import ConcurrentModificationError
+from service.mentor_sessions import Conversations
 from tools.velociraptor.adapter import MockTransport, window_to_case
 from tools.velociraptor.vql_templates import TEMPLATES
 
@@ -78,12 +82,43 @@ async def case_write_conflict(request: Request, exc: ConcurrentModificationError
     return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
+@app.exception_handler(UnapprovedAgentError)
+async def unapproved_agent(request: Request, exc: UnapprovedAgentError):
+    return JSONResponse(status_code=503, content={"detail": "agent contract not approved"})
+
+
 # Shared assets (the one design system + any static files). Mounted so every
 # page links /assets/app.css instead of inlining its own <style> and drifting.
 app.mount("/assets", StaticFiles(directory=str(STATIC_DIR)), name="assets")
 
-# In-memory investigation store (one-off demo runs): {investigation_id: {...}}.
-_STORE: dict[str, dict] = {}
+# One-off investigations share neither an identifier namespace nor an ADK
+# history across authenticated operators. Demo ids are opaque bearer handles.
+_STORE: dict[tuple, dict] = {}
+
+
+def _owner(principal):
+    return (principal["authenticated"], principal.get("identity"), principal["department"],
+            principal.get("issuer"), principal.get("subject"))
+
+
+def _commander(request: Request, claimed=None):
+    resolved = _authorize(request, autonomy.COMMANDER_NAME, claimed=claimed,
+                          data_classes=["case_memory"])
+    # Keep additional scope identifiers out of mission logs and cycle responses.
+    return {k: v for k, v in resolved.items() if k not in {"issuer", "subject"}}
+
+
+def _case_access(request: Request):
+    # Keep the public demo browsable. In strict mode the shared case queue
+    # follows the catalog's case-memory permission.
+    if principal_mod.require_authenticated():
+        _commander(request)
+
+
+def _investigator(request: Request):
+    return _authorize(request, INVESTIGATOR_AGENT, claimed=None,
+                      data_classes=INVESTIGATOR_DATA_CLASSES)
+
 
 # Lightweight rate limiter for the paid-model endpoints, so a public demo URL
 # cannot burn the quota. Per-instance sliding window — coarse but enough to stop
@@ -91,6 +126,7 @@ _STORE: dict[str, dict] = {}
 _RATE_MAX = int(os.environ.get("VIGIA_RATE_MAX", "8"))
 _RATE_WINDOW_S = int(os.environ.get("VIGIA_RATE_WINDOW_S", "60"))
 _RATE_HITS: dict[str, list] = {}
+_RATE_LOCK = threading.Lock()
 
 # Public showcase deployments can expose the UI and deterministic replay
 # without enabling any model-backed or autonomous work. Keep this switch at
@@ -110,14 +146,15 @@ def _require_agent_enabled() -> None:
 
 
 def _rate_ok(key: str) -> bool:
-    now = time.time()
-    q = _RATE_HITS.setdefault(key, [])
-    while q and q[0] < now - _RATE_WINDOW_S:
-        q.pop(0)
-    if len(q) >= _RATE_MAX:
-        return False
-    q.append(now)
-    return True
+    with _RATE_LOCK:
+        now = time.monotonic()
+        q = _RATE_HITS.setdefault(key, [])
+        while q and q[0] < now - _RATE_WINDOW_S:
+            q.pop(0)
+        if len(q) >= _RATE_MAX:
+            return False
+        q.append(now)
+        return True
 
 # Durable case store (Firestore when reachable, else memory — see case_store).
 _CASE_STORE = build_case_store()
@@ -384,23 +421,29 @@ async def _run_agent(session: PurpleTeamSession, prompt: str) -> dict:
     await runner.session_service.create_session(
         app_name="vigia_purple_team", user_id="perito", session_id="s")
     message = types.Content(role="user", parts=[types.Part(text=prompt)])
-    narration = []
-    async for event in runner.run_async(
-            user_id="perito", session_id="s", new_message=message):
-        if event.is_final_response() and event.content:
-            for part in event.content.parts or []:
-                if getattr(part, "text", None):
-                    narration.append(part.text)
-    verdicts = [e["detail"] for e in session.audit_trail if e["action"] == "adjudicate"]
-    return {"verdicts": verdicts, "narration": "".join(narration).strip()}
+    try:
+        narration = await final_text(runner.run_async(
+            user_id="perito", session_id="s", new_message=message))
+    except (PermissionError, UnapprovedAgentError):
+        raise
+    except Exception:
+        if not session._entries:
+            raise HTTPException(503, "investigation interrupted before sealing") from None
+        # Preserve completed work, never partial model text. Persist the
+        # interruption in the audit trail alongside the completed verdicts.
+        session._audit("agent_turn_failed", {"sealed": len(session._entries)})
+        return {"verdicts": autonomy.sealed_verdicts(session), "narration": None,
+                "agent_error": "turn interrupted after sealing"}
+    verdicts = autonomy.sealed_verdicts(session)
+    return {"verdicts": verdicts, "narration": narration}
 
 
 @app.post("/investigate")
 async def investigate(req: InvestigateRequest, request: Request) -> dict:
     # This route reaches the sealed core; the catalog decides whether the
     # department behind it may (red-team A-3).
-    _authorize(request, INVESTIGATOR_AGENT, claimed=req.department,
-               data_classes=INVESTIGATOR_DATA_CLASSES)
+    principal = _authorize(request, INVESTIGATOR_AGENT, claimed=req.department,
+                           data_classes=INVESTIGATOR_DATA_CLASSES)
     session = _new_session(req.case_id, req.examiner_id, scenario=req.scenario)
 
     if req.mode == "scripted":
@@ -431,7 +474,7 @@ async def investigate(req: InvestigateRequest, request: Request) -> dict:
     all_artifacts = [a for w in session._windows.values() for a in w["artifacts"]]
     nominations = SurprisalNominator().nominate(
         events_from_artifacts(all_artifacts), window_id=req.case_id)
-    inv_id = uuid.uuid4().hex[:12]
+    inv_id = uuid.uuid4().hex
     record = {
         "investigation_id": inv_id,
         "case_id": req.case_id,
@@ -439,12 +482,13 @@ async def investigate(req: InvestigateRequest, request: Request) -> dict:
         "scenario": req.scenario,
         "verdicts": result["verdicts"],
         "narration": result["narration"],
+        "agent_error": result.get("agent_error"),
         "chain": chain,
         "stream": entries,
         "audit_trail": session.audit_trail,
         "nominations": nominations,
     }
-    _STORE[inv_id] = record
+    _STORE[_owner(principal), inv_id] = record
     return record
 
 
@@ -489,7 +533,7 @@ def _session_for_case(case: dict, scenario: str) -> PurpleTeamSession:
     )
 
 
-@app.post("/cases")
+@app.post("/cases", dependencies=[Depends(_case_access)])
 def create_case(req: CaseCreateRequest) -> dict:
     # A created case is due immediately, so on the public demo one
     # unauthenticated POST here buys one Gemini turn on the next sweep. The cap
@@ -504,13 +548,13 @@ def create_case(req: CaseCreateRequest) -> dict:
     return {"case": case, "persistence": _CASE_STORE.backend}
 
 
-@app.get("/cases")
+@app.get("/cases", dependencies=[Depends(_case_access)])
 def list_cases() -> dict:
     """The fleet / queue view: cases worst-verdict first (needs attention on top)."""
     return {"cases": _CASE_STORE.list_cases(), "persistence": _CASE_STORE.backend}
 
 
-@app.get("/cases/{case_id}")
+@app.get("/cases/{case_id}", dependencies=[Depends(_case_access)])
 def get_case(case_id: str) -> dict:
     case = _CASE_STORE.get_case(case_id)
     if case is None:
@@ -523,7 +567,7 @@ def get_case(case_id: str) -> dict:
             "persistence": _CASE_STORE.backend}
 
 
-@app.get("/cases/{case_id}/stix")
+@app.get("/cases/{case_id}/stix", dependencies=[Depends(_case_access)])
 def get_case_stix(case_id: str) -> dict:
     """The sealed case as a STIX 2.1 bundle — for a SIEM, a TIP (MISP), or a
     court exhibit. Pure output of the seal: the entry_hash chain is referenced,
@@ -538,7 +582,7 @@ def get_case_stix(case_id: str) -> dict:
     return case_to_stix(case, chain_ok=chain["chain_ok"])
 
 
-@app.get("/cases/{case_id}/cacao")
+@app.get("/cases/{case_id}/cacao", dependencies=[Depends(_case_access)])
 def get_case_cacao(case_id: str) -> dict:
     """The autonomous investigation as an OASIS CACAO 2.0 playbook — for a SOAR
     platform or Google SecOps. Pure output of the sealed mission journal and
@@ -558,7 +602,7 @@ def get_case_cacao(case_id: str) -> dict:
                          chain_ok=chain["chain_ok"])
 
 
-@app.post("/cases/{case_id}/push-to-secops")
+@app.post("/cases/{case_id}/push-to-secops", dependencies=[Depends(_investigator)])
 def push_case_to_secops(case_id: str) -> dict:
     """Push the case's sealed verdict (as a STIX 2.1 bundle) to Google SecOps
     (Chronicle) over Pub/Sub. Downstream of the seal: the response reports the
@@ -578,7 +622,7 @@ def push_case_to_secops(case_id: str) -> dict:
     return {"case_id": case_id, "push": result}
 
 
-@app.get("/cases/{case_id}/exhibit")
+@app.get("/cases/{case_id}/exhibit", dependencies=[Depends(_case_access)])
 def get_case_exhibit(case_id: str) -> dict:
     """A self-contained exhibit bundle for independent, offline verification.
 
@@ -625,12 +669,16 @@ def get_case_exhibit(case_id: str) -> dict:
 @app.post("/cases/{case_id}/investigate")
 async def investigate_case(case_id: str, req: CaseInvestigateRequest,
                            request: Request) -> dict:
+    _authorize(request, INVESTIGATOR_AGENT, claimed=req.department,
+               data_classes=INVESTIGATOR_DATA_CLASSES)
     case = _CASE_STORE.get_case(case_id)
     if case is None:
         raise HTTPException(status_code=404, detail="case not found")
-    _authorize(request, INVESTIGATOR_AGENT, claimed=req.department,
-               data_classes=INVESTIGATOR_DATA_CLASSES)
 
+    if req.mode == "agent":
+        _require_agent_enabled()
+        if not _rate_ok("agent"):
+            raise HTTPException(429, "rate limited")
     session = _session_for_case(case, req.scenario)
     if req.mode == "scripted":
         if req.hunt_groups:
@@ -643,7 +691,6 @@ async def investigate_case(case_id: str, req: CaseInvestigateRequest,
             groups = [["pslist", "netstat"], ["process_creation_evtx"]]
         result = _run_scripted(session, groups)
     else:
-        _require_agent_enabled()
         prompt = req.prompt or (
             "Investigate this endpoint: collect its processes and network "
             "connections together as one window, then adjudicate it and report "
@@ -657,6 +704,7 @@ async def investigate_case(case_id: str, req: CaseInvestigateRequest,
         "case_id": case_id,
         "run_verdicts": result["verdicts"],
         "narration": result["narration"],
+        "agent_error": result.get("agent_error"),
         "worst_verdict": updated["worst_verdict"],
         "status": updated["status"],
         "sealed_verdicts_total": len(updated["entries"]),
@@ -963,21 +1011,22 @@ async def sweep(req: Request) -> dict:
     # A sealed escalation is cheap, but a sweep can run up to SWEEP_MAX_CYCLES
     # paid agentic cycles; rate-limit the wake-up so a public caller cannot spin
     # the fleet at will (red-team R2-1). The cron fires far below this cap.
+    principal = _commander(req)
     if not _rate_ok("sweep"):
         raise HTTPException(status_code=429, detail="rate limited")
     from datetime import datetime, timezone
     # A Pub/Sub push subscription can be configured to present an OIDC token;
     # when it is, the cron runs as a verified identity like any operator. When
     # it is not, its department is asserted and every cycle says so.
-    principal = _principal_for(req)
     trigger = _sweep_trigger()
     worked, skipped, deferred = [], [], []
+    attempts = 0
     for row in sorted(_CASE_STORE.list_cases(), key=_sweep_priority):
         cid = row["case_id"]
         # Avoid assembling long histories for excluded and deferred rows.
         if row.get("demo"):
             continue
-        if len(worked) >= SWEEP_MAX_CYCLES:
+        if attempts >= SWEEP_MAX_CYCLES:
             # Deferred, not dropped — and said out loud, because a sweep that
             # silently stopped part way would read as "every case is up to date".
             deferred.append({"case_id": cid,
@@ -987,6 +1036,8 @@ async def sweep(req: Request) -> dict:
             case = _CASE_STORE.get_case(cid)
             if case is None or case.get("demo"):
                 continue
+            # Charge attempted work even when a provider or commit fails.
+            attempts += 1
             result = await _run_cycle_on_case(
                 case, department=principal["department"],
                 trigger=trigger, principal=principal)
@@ -1001,11 +1052,12 @@ async def sweep(req: Request) -> dict:
             continue
         except Exception as exc:  # noqa: BLE001
             # One bad case must not stop the sweep for every other case.
-            log.exception("autonomous cycle failed on case %s", cid)
-            skipped.append({"case_id": cid, "reason": f"cycle failed: {exc}"})
+            log.warning("autonomous cycle failed on case %s (%s)", cid, type(exc).__name__)
+            skipped.append({"case_id": cid, "reason": "cycle failed"})
             continue
 
         if not result["acted"]:
+            attempts -= 1
             skipped.append({"case_id": cid, "reason": result["reason"],
                             "next_due_utc": (result.get("next_action") or {}).get("due_utc"),
                             "standing_down": result.get("standing_down")})
@@ -1048,7 +1100,7 @@ async def sweep(req: Request) -> dict:
     _SWEEP_STATE["last_swept"] = len(worked)
     _SWEEP_STATE["last_skipped"] = len(skipped)
     _SWEEP_STATE["last_deferred"] = len(deferred)
-    return {"worked": len(worked), "cases": worked,
+    return {"worked": len(worked), "attempted": attempts, "cases": worked,
             "skipped": len(skipped), "not_due": skipped,
             "deferred": len(deferred), "deferred_cases": deferred[:20],
             "cycle_cap": SWEEP_MAX_CYCLES,
@@ -1126,6 +1178,7 @@ async def run_case_cycle(case_id: str, req: CycleRequest,
     looking.
     """
     _require_agent_enabled()
+    principal = _commander(request, req.department)
     case = _CASE_STORE.get_case(case_id)
     if case is None:
         raise HTTPException(status_code=404, detail="case not found")
@@ -1133,7 +1186,6 @@ async def run_case_cycle(case_id: str, req: CycleRequest,
         raise HTTPException(status_code=429,
                             detail="rate limited — an agentic cycle calls "
                                    "Gemini; try again in a few seconds")
-    principal = _principal_for(request, req.department)
     try:
         result = await _run_cycle_on_case(
             case, department=principal["department"], trigger="operator",
@@ -1150,7 +1202,7 @@ async def run_case_cycle(case_id: str, req: CycleRequest,
             "persistence": _CASE_STORE.backend}
 
 
-@app.get("/cases/{case_id}/mission")
+@app.get("/cases/{case_id}/mission", dependencies=[Depends(_case_access)])
 def case_mission(case_id: str) -> dict:
     """The case's working memory: what the fleet established, tried, and
     planned across every cycle — with its hash chain re-verified, so a memory
@@ -1197,13 +1249,13 @@ def acknowledge_escalation(case_id: str, index: str, req: AcknowledgeRequest,
     which made the id branch unreachable and left acknowledging positional-only
     (red-team A-7).
     """
+    principal = _commander(request)
     case = _CASE_STORE.get_case(case_id)
     if case is None:
         raise HTTPException(status_code=404, detail="case not found")
     # Who says they handled it, and whether we know that. An escalation for a
     # sealed malicious verdict stops demanding attention when this is written,
     # so the claim and its confidence have to travel together.
-    principal = _principal_for(request)
     mission = mem.attach(case)
     try:
         entry = mem.acknowledge_escalation(
@@ -1219,7 +1271,7 @@ def acknowledge_escalation(case_id: str, index: str, req: AcknowledgeRequest,
     return {"acknowledged": entry, "now_showing": mission.get("escalation")}
 
 
-@app.post("/demo/seed")
+@app.post("/demo/seed", dependencies=[Depends(_investigator)])
 def demo_seed() -> dict:
     """Reset the showcase to a clean, predictable state — so a judge arriving on
     any day of the review window sees the same three cases: a resolved-benign
@@ -1252,8 +1304,8 @@ def demo_seed() -> dict:
 
 
 @app.get("/investigations/{inv_id}")
-def get_investigation(inv_id: str) -> dict:
-    record = _STORE.get(inv_id)
+def get_investigation(inv_id: str, request: Request) -> dict:
+    record = _STORE.get((_owner(_investigator(request)), inv_id))
     if record is None:
         raise HTTPException(status_code=404, detail="investigation not found")
     return record
@@ -1262,33 +1314,39 @@ def get_investigation(inv_id: str) -> dict:
 # --- mentor consultation agent (a second ADK agent, multi-turn) -------------
 
 CONSULT_APP = "vigia_mentor"
-_consult_runner = None
-_consult_sessions: set[str] = set()
+_conversations = Conversations()
 
 
-def _get_consult_runner():
-    """Lazy singleton ADK runner for the mentor agent, bound to the live
-    investigation store so it can read real sealed cases."""
-    global _consult_runner
-    if _consult_runner is None:
-        from google.adk.runners import InMemoryRunner
-        from agent.consult_agent import build_consult_agent
-        from agent.consult_tools import ConsultTools
-        agent = build_consult_agent(ConsultTools(store=_STORE))
-        _consult_runner = InMemoryRunner(agent=agent, app_name=CONSULT_APP)
-    return _consult_runner
+def _mentor_runner(owner):
+    from google.adk.runners import InMemoryRunner
+    from agent.consult_agent import build_consult_agent
+    from agent.consult_tools import ConsultTools
+
+    def lookup(inv_id):
+        # Teaching permission alone grants no access to investigation records.
+        try:
+            catalog.authorize(INVESTIGATOR_AGENT, department=owner[2],
+                              data_classes=["sealed_verdicts"])
+        except PermissionError:
+            return None
+        return _STORE.get((owner, inv_id))
+
+    agent = build_consult_agent(ConsultTools(lookup=lookup))
+    return InMemoryRunner(agent=agent, app_name=CONSULT_APP)
 
 
 class ConsultRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
-    session_id: Optional[str] = None
+    session_id: Optional[str] = Field(None, min_length=1, max_length=64)
 
 
 @app.post("/consult")
-async def consult(req: ConsultRequest) -> dict:
+async def consult(req: ConsultRequest, request: Request) -> dict:
     """One turn with the mentor agent. Pass the returned session_id back on the
     next call to keep the conversation (the junior examiner's follow-ups)."""
     _require_agent_enabled()
+    principal = _authorize(request, CONSULT_APP, claimed=None,
+                           data_classes=["reference_material"])
     # Public and paid: each turn is a Gemini call. Rate-limit like every other
     # model-touching route so a caller cannot burn the quota (red-team R2-1).
     if not _rate_ok("consult"):
@@ -1315,28 +1373,24 @@ async def consult(req: ConsultRequest) -> dict:
                     "need one and is unaffected."),
         )
     from google.genai import types
-    runner = _get_consult_runner()
-    # Bound the session id a caller controls, so it cannot be used to grow
-    # _consult_sessions without limit.
-    sid = (req.session_id or uuid.uuid4().hex[:12])[:64]
-    if sid not in _consult_sessions:
-        await runner.session_service.create_session(
-            app_name=CONSULT_APP, user_id="perito", session_id=sid)
-        _consult_sessions.add(sid)
+    owner = _owner(principal)
     message = types.Content(role="user", parts=[types.Part(text=req.message)])
-    answer = []
-    async for event in runner.run_async(
-            user_id="perito", session_id=sid, new_message=message):
-        if event.is_final_response() and event.content:
-            for part in event.content.parts or []:
-                if getattr(part, "text", None):
-                    answer.append(part.text)
-    return {"session_id": sid, "answer": "".join(answer).strip()}
+    try:
+        async with _conversations.turn(owner, req.session_id,
+                                       lambda: _mentor_runner(owner)) as (sid, runner):
+            text = await final_text(runner.run_async(
+                user_id=sid, session_id=sid, new_message=message))
+            return {"session_id": sid, "answer": text}
+    except (HTTPException, UnapprovedAgentError):
+        raise
+    except Exception:
+        log.warning("Mentor turn interrupted")
+        raise HTTPException(503, "mentor interrupted; start a new conversation") from None
 
 
 @app.get("/investigations/{inv_id}/stream")
-def get_stream(inv_id: str) -> Any:
-    record = _STORE.get(inv_id)
+def get_stream(inv_id: str, request: Request) -> Any:
+    record = _STORE.get((_owner(_investigator(request)), inv_id))
     if record is None:
         raise HTTPException(status_code=404, detail="investigation not found")
     # Re-verify on read so the caller never trusts an unchecked chain.

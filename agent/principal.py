@@ -230,6 +230,7 @@ def resolve(*, authorization_header: Optional[str] = None,
         department = _roster_department(identity)
         if department:
             return {"department": department, "identity": email,
+                    "issuer": identity.get("iss"), "subject": identity.get("sub"),
                     "authenticated": True, "how": "verified identity token"}
         # A real, verified identity this deployment has not rostered used to be
         # refused outright — while the same caller sending NO header at all was

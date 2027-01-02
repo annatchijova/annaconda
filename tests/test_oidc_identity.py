@@ -272,13 +272,15 @@ def test_the_sweep_runs_as_a_verified_oidc_identity(idp, monkeypatch):
     monkeypatch.setattr(app_mod, "_CASE_STORE", MemoryCaseStore())
     app_mod._RATE_HITS.clear()
     with TestClient(app_mod.app) as client:
-        client.post("/cases", json={"case_id": "OIDC-1", "examiner_id": "e",
-                                    "scenario": "attack"}).raise_for_status()
+        headers = {"Authorization": f"Bearer {_token()}"}
+        client.post("/cases", headers=headers,
+                    json={"case_id": "OIDC-1", "examiner_id": "e",
+                          "scenario": "attack"}).raise_for_status()
         assert client.post("/tasks/sweep", json={}).status_code == 403
         r = client.post("/tasks/sweep", json={},
                         headers={"Authorization": f"Bearer {_token()}"})
         assert r.status_code == 200, r.text
-        journal = client.get("/cases/OIDC-1/mission").json()["journal"]
+        journal = client.get("/cases/OIDC-1/mission", headers=headers).json()["journal"]
         health = client.get("/health").json()
     begin = [e for e in journal if e["action"] == "begin_cycle"]
     assert begin and begin[0]["detail"]["principal"]["authenticated"] is True

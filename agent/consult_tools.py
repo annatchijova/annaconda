@@ -33,8 +33,9 @@ class ConsultTools:
     """Read-only mentor tools. ``store`` is the service's investigation store
     (a dict investigation_id -> record); omit it in contexts with no cases."""
 
-    def __init__(self, store: Optional[dict] = None):
-        self._store = store if store is not None else {}
+    def __init__(self, store: Optional[dict] = None, *, lookup=None):
+        records = store if store is not None else {}
+        self._lookup = lookup if lookup is not None else records.get
 
     def explain_mitre_technique(self, technique_id: str) -> dict:
         """Explain a MITRE ATT&CK technique to a junior examiner.
@@ -124,7 +125,7 @@ class ConsultTools:
         Use this to help a junior read a real case. You must report these
         sealed facts as-is; you cannot change or reinterpret the verdict.
         """
-        record = self._store.get((investigation_id or "").strip())
+        record = self._lookup((investigation_id or "").strip())
         if record is None:
             return {"found": False,
                     "message": f"No investigation {investigation_id!r} on record."}
@@ -140,7 +141,7 @@ class ConsultTools:
                     "verdict_state": v["verdict_state"],
                     "score": v["score"],
                     "confidence": v["confidence"],
-                    "mitre_techniques": v.get("mitre_techniques", []),
+                    "mitre_techniques": list(v.get("mitre_techniques", [])),
                     "entry_hash": v["entry_hash"][:16] + "…",
                 }
                 for v in record.get("verdicts", [])
