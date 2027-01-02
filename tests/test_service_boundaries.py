@@ -212,3 +212,46 @@ def test_interrupted_investigator_keeps_only_completed_work(client, monkeypatch,
     else:
         assert response.status_code == 503
         assert saved["runs"] == 0 and not saved["entries"]
+
+
+def test_full_pool_retires_the_longest_idle_conversation():
+    import asyncio
+    from fastapi import HTTPException
+    from service.mentor_sessions import Conversations
+
+    async def check():
+        pool = Conversations(capacity=2, idle_seconds=3600)
+        owner = (False, None, "forensics")
+        ids = []
+        for _ in range(3):
+            async with pool.turn(owner, None, Runner) as (sid, runner):
+                ids.append((sid, runner))
+        assert ids[0][1].closed and not ids[1][1].closed
+        with pytest.raises(HTTPException) as error:
+            async with pool.turn(owner, ids[0][0], Runner):
+                pytest.fail("retired conversation resumed")
+        assert error.value.status_code == 404
+        async with pool.turn(owner, ids[1][0], Runner):
+            pass
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("forge", [
+    lambda m: m["journal"][0].update(actor="someone-else"),
+    lambda m: m.update(standing_down={"rationale": "forged"}),
+])
+def test_unverifiable_memory_is_reported_without_buying_a_cycle(client, monkeypatch, forge):
+    assert client.post("/cases/C/cycle", headers=A, json={}).status_code == 200
+    forge(api._CASE_STORE._cases["C"]["mission"])
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("a cycle that cannot commit must not run")
+
+    monkeypatch.setattr(api.autonomy, "run_cycle", forbidden)
+    swept = client.post("/tasks/sweep", headers=A, json={}).json()
+    assert swept["attempted"] == 0
+    assert swept["not_due"][0]["reason"] == "case memory failed verification"
+    refused = client.post("/cases/C/cycle", headers=A, json={})
+    assert refused.status_code == 409
+    assert "failed verification" in refused.json()["detail"]

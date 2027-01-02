@@ -426,7 +426,10 @@ async def _run_agent(session: PurpleTeamSession, prompt: str) -> dict:
             user_id="perito", session_id="s", new_message=message))
     except (PermissionError, UnapprovedAgentError):
         raise
-    except Exception:
+    except Exception as exc:
+        # Type only: provider messages may carry request bodies or credentials.
+        log.warning("investigator turn failed on case %s (%s)",
+                    session.case_id, type(exc).__name__)
         if not session._entries:
             raise HTTPException(503, "investigation interrupted before sealing") from None
         # Preserve completed work, never partial model text. Persist the
@@ -947,6 +950,17 @@ async def _run_cycle_on_case(case: dict, *, department: str, trigger: str,
     # wake-ups on most cases correctly skip. Building one for every skipped
     # case leaked a directory per case per sweep — on a cron, forever.
     mission = mem.attach(case)
+    # The store refuses to extend memory that does not verify, so a cycle on it
+    # can never commit. Say so before paying for one: otherwise every sweep
+    # re-buys a doomed cycle and reports tampering as a write race. Checked
+    # before the due test, because a forged stand-down would hide behind it.
+    memory = mem.verify_mission(mission)
+    if not memory["memory_ok"]:
+        log.warning("case %s not worked: its memory failed verification", cid)
+        return {"acted": False, "reason": "case memory failed verification",
+                "case_id": cid, "memory": memory,
+                "next_action": mission.get("next_action"),
+                "standing_down": mission.get("standing_down") is not None}
     if not force and not mem.is_due(mission):
         return {"acted": False, "reason": "not due", "case_id": cid,
                 "next_action": mission.get("next_action"),
@@ -1195,6 +1209,8 @@ async def run_case_cycle(case_id: str, req: CycleRequest,
         # the honest outcome — writing would drop one cycle's reasoning and
         # leave the memory chain failing verification.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not result["acted"] and not result.get("memory", {}).get("memory_ok", True):
+        raise HTTPException(status_code=409, detail=result["reason"])
     updated = _CASE_STORE.get_case(case_id) or case
     return {"cycle": result, "status": updated.get("status"),
             "worst_verdict": updated.get("worst_verdict"),
@@ -1383,8 +1399,8 @@ async def consult(req: ConsultRequest, request: Request) -> dict:
             return {"session_id": sid, "answer": text}
     except (HTTPException, UnapprovedAgentError):
         raise
-    except Exception:
-        log.warning("Mentor turn interrupted")
+    except Exception as exc:
+        log.warning("Mentor turn interrupted (%s)", type(exc).__name__)
         raise HTTPException(503, "mentor interrupted; start a new conversation") from None
 
 

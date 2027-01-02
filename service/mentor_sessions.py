@@ -30,7 +30,12 @@ async def _close(item):
 
 
 class Conversations:
-    """Keep active turns pinned. Expire idle sessions on the next request."""
+    """Keep active turns pinned. Expire idle sessions on the next request.
+
+    At capacity the longest-idle conversation makes room. Refusing instead
+    would let one caller opening new conversations at the permitted rate lock
+    everyone out for the whole idle period.
+    """
 
     def __init__(self, capacity=128, idle_seconds=1800):
         self._items = {}
@@ -45,6 +50,11 @@ class Conversations:
             expired = [key for key, item in self._items.items()
                        if not item.active and now - item.idle_since >= self.idle_seconds]
             retired = [self._items.pop(key) for key in expired]
+            if requested is None and len(self._items) >= self.capacity:
+                idle = [key for key, item in self._items.items() if not item.active]
+                if idle:
+                    oldest = min(idle, key=lambda key: self._items[key].idle_since)
+                    retired.append(self._items.pop(oldest))
         for item in retired:
             await _close(item)
 

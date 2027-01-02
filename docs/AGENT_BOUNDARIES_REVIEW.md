@@ -58,11 +58,16 @@ boundaries within a trusted process.
   when that department also has investigator permission. Training retains
   reference lookups.
 - The mentor keeps up to 128 isolated conversations per process. Idle sessions
-  expire after 30 minutes on the next request. A concurrent turn returns 409.
+  expire after 30 minutes on the next request. At capacity the longest-idle
+  conversation is retired. Only when every conversation is mid-turn does a new
+  one get a 503. A concurrent turn returns 409.
   Unknown, expired or differently scoped IDs return 404. A failed turn returns
   503 and retires that conversation. Start again without a session ID. Process
   restarts discard conversations and one-off records. These are not durable
   case storage.
+- A case whose mission memory fails verification is not worked. The sweep skips
+  it with that reason and without spending its budget, and an on-demand cycle
+  returns 409. It needs a human to examine the record.
 - An interrupted investigator returns 503 before the first seal. After a seal,
   it returns the completed results with a null narration and an explicit
   agent_error. Sweeps report attempted and worked counts separately. A model
