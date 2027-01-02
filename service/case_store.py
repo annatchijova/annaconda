@@ -23,45 +23,69 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Optional
+from uuid import uuid4
 
 from agent.mission import (
-    load_mission, new_mission, note_open_question, resolve_open_question,
+    load_mission, new_mission, note_open_question, resolve_open_question, verify_mission,
 )
 from core.verdict_stream import GENESIS_HASH
 from service.chain_store import (
-    ConcurrentModificationError, SegmentedChain, new_index,
+    ChainStoreError, ConcurrentModificationError, SegmentedChain, new_index,
 )
 
 
-def _check_continuation(case: dict, entries: list) -> None:
-    """Reject a run whose sealed entries do not chain onto the case's current
-    tail — the signature of a concurrent writer that advanced the chain after
-    this run read it (red-team R3-2). Mirrors SegmentedChain.check for the
-    in-memory backend, which stores its chain inline.
+# None is the expected revision of a legacy document. An omitted argument
+# means the caller is starting a fresh operation, not continuing a prior read.
+_UNSET = object()
 
-    Like SegmentedChain.check, a first run into an empty case is not checked
-    (there is nothing to chain onto — the entry's own seq-0/GENESIS validity is
-    the sealer's contract, not the store's). Otherwise the first new entry must
-    be sequence-contiguous with the stored tail, and — when it declares one —
-    chain onto the stored tail's hash.
+
+def _check_revision(case, expected_revision):
+    if expected_revision is not _UNSET and (
+            case is None or case.get("store_revision") != expected_revision):
+        raise ConcurrentModificationError("case changed since it was read")
+
+
+def _mission_update(case: dict, mission: dict) -> dict:
+    """Accept only a verified continuation of this case's committed memory."""
+    candidate = deepcopy(mission)
+    if not isinstance(candidate, dict) or candidate.get("case_id") != case["case_id"]:
+        raise ConcurrentModificationError("mission belongs to a different case")
+    previous = (case.get("mission") or {}).get("journal") or []
+    journal = candidate.get("journal")
+    if not isinstance(journal, list) or len(journal) < len(previous):
+        raise ConcurrentModificationError("mission history has since been replaced")
+    if any(old != new for old, new in zip(previous, journal)):
+        raise ConcurrentModificationError("mission journal diverged")
+    try:
+        valid = verify_mission(candidate)["memory_ok"]
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ConcurrentModificationError("malformed mission") from exc
+    if not valid:
+        raise ConcurrentModificationError("mission failed verification")
+    return candidate
+
+
+def _check_continuation(case: dict, entries: list) -> None:
+    """Validate every new link before changing any case state.
+
+    This is a structural append check. The core verifier remains responsible
+    for independently recomputing the seals.
     """
-    if not entries:
-        return
     existing = case.get("entries") or []
-    if not existing:
-        return
-    tail = existing[-1]
-    tail_seq = tail.get("sequence", len(existing) - 1)
-    first = entries[0]
-    if first.get("sequence") != tail_seq + 1:
-        raise ConcurrentModificationError(
-            f"run sequence {first.get('sequence')!r} is not contiguous with the "
-            f"stored tail {tail_seq!r} — another writer advanced the sealed chain")
-    prev = first.get("prev_entry_hash") or first.get("prev_hash")
-    if prev and prev != tail.get("entry_hash"):
-        raise ConcurrentModificationError(
-            "run's first new entry does not chain onto the case's current tail — "
-            "it was minted against state that has since been replaced")
+    prev = existing[-1]["entry_hash"] if existing else GENESIS_HASH
+    for sequence, entry in enumerate(entries, start=len(existing)):
+        if (not isinstance(entry, dict)
+                or type(entry.get("sequence")) is not int
+                or entry["sequence"] != sequence
+                or entry.get("case_id", case["case_id"]) != case["case_id"]
+                or entry.get("prev_entry_hash") != prev
+                or not isinstance(entry.get("entry_hash"), str)
+                or not entry["entry_hash"]):
+            raise ConcurrentModificationError(
+                f"invalid link at sequence {sequence} — run may have been "
+                "minted against state that has since been replaced")
+        prev = entry["entry_hash"]
+
 
 log = logging.getLogger("annaconda.case_store")
 
@@ -98,6 +122,7 @@ def _summarize(case: dict) -> dict:
     return {
         "case_id": case["case_id"],
         "host": case.get("host", {}),
+        "demo": bool(case.get("demo")),
         "examiner_id": case.get("examiner_id"),
         "status": case.get("status", "open"),
         "worst_verdict": case.get("worst_verdict"),
@@ -227,6 +252,12 @@ def _apply_run(case: dict, entries: list, verdicts: list, audit: list) -> dict:
     """Append one investigation run's sealed output to the case, recompute the
     worst verdict and status. Pure dict update — the sealing already happened
     upstream; this only accumulates it."""
+    # Iterators must not be consumed by validation before publication.
+    if not isinstance(entries, (list, tuple)):
+        entries = list(entries)
+    if not isinstance(verdicts, (list, tuple)):
+        verdicts = list(verdicts)
+    _check_continuation(case, entries)
     case.setdefault("entries", []).extend(entries)
     case.setdefault("verdicts", []).extend(verdicts)
     case.setdefault("audit_trail", []).extend(audit)
@@ -277,6 +308,7 @@ class MemoryCaseStore:
             "scenario": scenario,
             "mission": new_mission(case_id),
         }
+        case["store_revision"] = uuid4().hex
         snapshot = deepcopy(case)
         with self._lock:
             if case_id in self._cases:
@@ -302,25 +334,18 @@ class MemoryCaseStore:
         return rows
 
     @contextmanager
-    def _edit(self, case_id: str, mission: Optional[dict] = None):
+    def _edit(self, case_id: str, expected_revision, mission=_UNSET):
         """Publish a complete update only if its source snapshot is current."""
         with self._lock:
-            original = self._cases[case_id]
+            original = self._cases.get(case_id)
+        _check_revision(original, expected_revision)
+        if original is None:
+            raise KeyError(case_id)
         case = original.copy()
-        if mission is not None:
-            previous = original["mission"]["journal"]
-            mission = deepcopy(mission)
-            journal = mission["journal"]
-            if (len(journal) < len(previous)
-                    or any(old != new for old, new in zip(previous, journal))):
-                raise ConcurrentModificationError("mission journal diverged")
-            if (previous and len(journal) > len(previous)
-                    and journal[len(previous)].get("prev_hash") != previous[-1]["entry_hash"]):
-                raise ConcurrentModificationError("mission appended against a stale head")
-            case["mission"] = mission
-        else:
-            case["mission"] = deepcopy(original["mission"])
+        case["mission"] = (deepcopy(original["mission"]) if mission is _UNSET
+                           else _mission_update(original, mission))
         yield case
+        case["store_revision"] = uuid4().hex
         with self._lock:
             if self._cases.get(case_id) is not original:
                 raise ConcurrentModificationError("case changed during update")
@@ -330,24 +355,27 @@ class MemoryCaseStore:
     def _append(case, entries, verdicts, audit):
         # Existing entries are immutable inside the store. Copy only list
         # containers, new data, and working state that adjudication can edit.
-        _check_continuation(case, entries)
         for field in ("entries", "verdicts", "audit_trail"):
             case[field] = list(case[field])
         case["open_question"] = deepcopy(case["open_question"])
-        _apply_run(case, *deepcopy((entries, verdicts, audit)))
+        batch = tuple(rows if isinstance(rows, (list, tuple)) else list(rows)
+                      for rows in (entries, verdicts, audit))
+        _apply_run(case, *deepcopy(batch))
 
-    def apply_run(self, case_id: str, entries, verdicts, audit) -> dict:
-        with self._edit(case_id) as case:
+    def apply_run(self, case_id: str, entries, verdicts, audit, *,
+                  expected_revision=_UNSET) -> dict:
+        with self._edit(case_id, expected_revision) as case:
             self._append(case, entries, verdicts, audit)
         return deepcopy(case)
 
-    def save_mission(self, case_id: str, mission: dict) -> None:
-        with self._edit(case_id, mission):
+    def save_mission(self, case_id: str, mission: dict, *,
+                     expected_revision=_UNSET) -> None:
+        with self._edit(case_id, expected_revision, mission):
             pass
 
     def apply_cycle(self, case_id: str, entries, verdicts, audit,
-                    mission: dict) -> dict:
-        with self._edit(case_id, mission) as case:
+                    mission: dict, *, expected_revision=_UNSET) -> dict:
+        with self._edit(case_id, expected_revision, mission) as case:
             if verdicts:
                 self._append(case, entries, verdicts, audit)
             else:
@@ -412,7 +440,7 @@ class FirestoreCaseStore:
             @staticmethod
             def read(doc_id):
                 ref = col.document(doc_id)
-                snap = ref.get(transaction=transaction) if transaction else ref.get()
+                snap = ref.get(transaction=transaction) if transaction is not None else ref.get()
                 return snap.to_dict() if snap.exists else None
 
             @staticmethod
@@ -429,7 +457,11 @@ class FirestoreCaseStore:
 
             @staticmethod
             def delete(doc_id):
-                col.document(doc_id).delete()
+                ref = col.document(doc_id)
+                if transaction is None:
+                    ref.delete()
+                else:
+                    transaction.delete(ref)
 
         return _Collection
 
@@ -450,7 +482,7 @@ class FirestoreCaseStore:
                 atomic=transaction is not None)
         return updated
 
-    def _assemble(self, case: dict) -> dict:
+    def _assemble(self, case: dict, transaction=None) -> dict:
         """Put the segmented chains back, so every caller and every verifier
         sees one unbroken history exactly as before segmentation.
 
@@ -462,8 +494,14 @@ class FirestoreCaseStore:
         database. A field without an index is therefore left exactly as stored,
         and the next write migrates it into segments.
         """
-        collection = self._segments(case["case_id"])
+        collection = self._segments(case["case_id"], transaction=transaction)
         index = case.get("chain_index") or {}
+        # Every versioned document was written with all four indexes. Missing
+        # indexes must never make its inline placeholders look like history.
+        if not isinstance(index, dict) or ("store_revision" in case and (
+                not all(field in index for field in _CHAINED)
+                or not isinstance(case.get("mission"), dict))):
+            raise ChainStoreError("incomplete case index")
         for field in ("entries", "verdicts", "audit_trail"):
             if field in index:
                 case[field] = SegmentedChain(collection, field).read_all(
@@ -476,6 +514,8 @@ class FirestoreCaseStore:
 
     def _persist(self, case: dict, *, creating: bool = False) -> None:
         doc, chains = _split_chains(case)
+        # Storage concurrency metadata only, never included in a seal.
+        doc["store_revision"] = uuid4().hex
         case_ref = self._col.document(case["case_id"])
 
         def checked_index(snap):
@@ -483,7 +523,10 @@ class FirestoreCaseStore:
                 raise ConcurrentModificationError(f"case {case['case_id']} already exists")
             if not creating and not snap.exists:
                 raise ConcurrentModificationError("case deleted during update")
-            current = (snap.to_dict() or {}).get("chain_index") or {}
+            stored = snap.to_dict() if snap.exists else {}
+            if not creating:
+                _check_revision(stored, case.get("store_revision"))
+            current = stored.get("chain_index") or {}
             if current != (case.get("chain_index") or {}):
                 raise ConcurrentModificationError("case history changed during update")
             return current
@@ -493,6 +536,7 @@ class FirestoreCaseStore:
             doc["chain_index"] = self._append_chains(
                 case["case_id"], checked_index(case_ref.get()), chains)
             case_ref.set(doc)
+            case["store_revision"] = doc["store_revision"]
             case["chain_index"] = doc["chain_index"]
             return
 
@@ -512,6 +556,7 @@ class FirestoreCaseStore:
             return new_index
 
         case["chain_index"] = _commit(self._db.transaction())
+        case["store_revision"] = doc["store_revision"]
 
     # -- store interface ---------------------------------------------------
 
@@ -533,20 +578,45 @@ class FirestoreCaseStore:
         return case
 
     def get_case(self, case_id: str) -> Optional[dict]:
-        snap = self._col.document(case_id).get()
-        if not snap.exists:
-            return None
-        return self._assemble(snap.to_dict())
+        ref = self._col.document(case_id)
+
+        def read(transaction):
+            snap = ref.get(transaction=transaction) if transaction is not None else ref.get()
+            if not snap.exists:
+                return None
+            case = snap.to_dict()
+            if case.get("case_id") != case_id:
+                raise ChainStoreError("case document identity mismatch")
+            return self._assemble(case, transaction=transaction)
+
+        if getattr(self._db, "transaction", None) is None:
+            return read(None)
+        # A concurrent delete/recreate cannot mix a header and segments
+        # belonging to different incarnations of the same case.
+        from google.cloud import firestore
+        return firestore.transactional(read)(self._db.transaction(read_only=True))
 
     def delete_case(self, case_id: str) -> None:
-        snap = self._col.document(case_id).get()
-        if snap.exists:
-            case = snap.to_dict()
-            collection = self._segments(case_id)
-            index = case.get("chain_index") or {}
+        ref = self._col.document(case_id)
+
+        def delete(transaction):
+            snap = ref.get(transaction=transaction) if transaction is not None else ref.get()
+            if not snap.exists:
+                return
+            collection = self._segments(case_id, transaction=transaction)
+            index = snap.to_dict().get("chain_index") or {}
             for field in _CHAINED:
                 SegmentedChain(collection, field).delete_all(index.get(field))
-        self._col.document(case_id).delete()
+            if transaction is None:
+                ref.delete()
+            else:
+                transaction.delete(ref)
+
+        if getattr(self._db, "transaction", None) is None:
+            delete(None)
+            return
+        from google.cloud import firestore
+        firestore.transactional(delete)(self._db.transaction())
 
     def list_cases(self) -> list[dict]:
         # Deliberately not assembled: the queue is rendered from the case
@@ -556,26 +626,30 @@ class FirestoreCaseStore:
                                  r["updated_utc"] or ""), reverse=True)
         return rows
 
-    def apply_run(self, case_id: str, entries, verdicts, audit) -> dict:
+    def apply_run(self, case_id: str, entries, verdicts, audit, *,
+                  expected_revision=_UNSET) -> dict:
         case = self.get_case(case_id)
+        _check_revision(case, expected_revision)
         if case is None:
             raise KeyError(case_id)
         _apply_run(case, entries, verdicts, audit)
         self._persist(case)
         return case
 
-    def save_mission(self, case_id: str, mission: dict) -> None:
+    def save_mission(self, case_id: str, mission: dict, *,
+                     expected_revision=_UNSET) -> None:
         """Persist the fleet's working memory on its own, for a caller that
         changed only the memory. A cycle that also sealed verdicts must use
         apply_cycle instead — see the note there."""
         case = self.get_case(case_id)
+        _check_revision(case, expected_revision)
         if case is None:
             raise KeyError(case_id)
-        case["mission"] = mission
+        case["mission"] = _mission_update(case, mission)
         self._persist(case)
 
     def apply_cycle(self, case_id: str, entries, verdicts, audit,
-                    mission: dict) -> dict:
+                    mission: dict, *, expected_revision=_UNSET) -> dict:
         """Persist one cycle's sealed output and its memory in a single write.
 
         Why this exists rather than apply_run followed by save_mission: each of
@@ -588,9 +662,10 @@ class FirestoreCaseStore:
         chain, one write.
         """
         case = self.get_case(case_id)
+        _check_revision(case, expected_revision)
         if case is None:
             raise KeyError(case_id)
-        case["mission"] = mission
+        case["mission"] = _mission_update(case, mission)
         if verdicts:
             _apply_run(case, entries, verdicts, audit)
         else:

@@ -245,7 +245,11 @@ class SegmentedChain:
         starts = index.get("boundaries")
         count = index.get("count")
         segments = index.get("segments")
+        tail_bytes = index.get("tail_bytes")
         if (type(count) is not int or count < 0
+                or type(tail_bytes) is not int or tail_bytes < 0
+                or bool(tail_bytes) != bool(count)
+                or (count and self.field in ("entries", "journal") and not index.get("head"))
                 or not isinstance(starts, list)
                 or type(segments) is not int or segments != len(starts)
                 or bool(count) != bool(starts)

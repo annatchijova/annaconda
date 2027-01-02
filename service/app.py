@@ -651,7 +651,8 @@ async def investigate_case(case_id: str, req: CaseInvestigateRequest,
         result = await _run_agent(session, prompt)
 
     updated = _CASE_STORE.apply_run(
-        case_id, list(session._entries), result["verdicts"], session.audit_trail)
+        case_id, list(session._entries), result["verdicts"], session.audit_trail,
+        expected_revision=case.get("store_revision"))
     return {
         "case_id": case_id,
         "run_verdicts": result["verdicts"],
@@ -917,7 +918,8 @@ async def _run_cycle_on_case(case: dict, *, department: str, trigger: str,
     # cycle sealed nothing: a cycle that only reasoned still changed what the
     # next one knows.
     _CASE_STORE.apply_cycle(cid, list(session._entries), result["verdicts"],
-                            session.audit_trail, case["mission"])
+                            session.audit_trail, case["mission"],
+                            expected_revision=case.get("store_revision"))
     return result
 
 
@@ -972,12 +974,8 @@ async def sweep(req: Request) -> dict:
     worked, skipped, deferred = [], [], []
     for row in sorted(_CASE_STORE.list_cases(), key=_sweep_priority):
         cid = row["case_id"]
-        case = _CASE_STORE.get_case(cid)
-        if case is None:
-            continue
-        # Demo/showcase cases are left untouched so a judge always sees a clean,
-        # predictable state (they drive those from /console themselves).
-        if case.get("demo"):
+        # Avoid assembling long histories for excluded and deferred rows.
+        if row.get("demo"):
             continue
         if len(worked) >= SWEEP_MAX_CYCLES:
             # Deferred, not dropped — and said out loud, because a sweep that
@@ -986,6 +984,9 @@ async def sweep(req: Request) -> dict:
                              "worst_verdict": row.get("worst_verdict")})
             continue
         try:
+            case = _CASE_STORE.get_case(cid)
+            if case is None or case.get("demo"):
+                continue
             result = await _run_cycle_on_case(
                 case, department=principal["department"],
                 trigger=trigger, principal=principal)
@@ -1212,7 +1213,7 @@ def acknowledge_escalation(case_id: str, index: str, req: AcknowledgeRequest,
     except mem.MissionError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     try:
-        _CASE_STORE.save_mission(case_id, mission)
+        _CASE_STORE.save_mission(case_id, mission, expected_revision=case.get("store_revision"))
     except ConcurrentModificationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"acknowledged": entry, "now_showing": mission.get("escalation")}
@@ -1244,7 +1245,8 @@ def demo_seed() -> dict:
         session = _session_for_case(case, scenario)
         result = _run_scripted(session, groups)
         _CASE_STORE.apply_run(cid, list(session._entries),
-                              result["verdicts"], session.audit_trail)
+                              result["verdicts"], session.audit_trail,
+                              expected_revision=case.get("store_revision"))
     return {"seeded": list(plan), "note": "demo cases are excluded from the "
             "autonomous sweep so they stay stable for review"}
 

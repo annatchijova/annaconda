@@ -67,3 +67,10 @@ def test_direct_retry_clears_uncommitted_suffix_on_rollover(history):
     updated_entries = entries + [{"entry_hash": "4"}]
     updated = chain.append_from(index, updated_entries)
     assert chain.read_all(updated) == updated_entries
+
+
+@pytest.mark.parametrize("bad", [{"head": None}, {"tail_bytes": -1}, {"tail_bytes": True}])
+def test_nonempty_index_needs_head_and_valid_tail(history, bad):
+    chain, index, _, _ = history
+    with pytest.raises(cs.ChainStoreError):
+        chain.read_all({**index, **bad})

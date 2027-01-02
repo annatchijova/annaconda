@@ -26,7 +26,7 @@ def test_return_values_and_inputs_are_detached(store):
     for row in store.list_cases():
         row["host"].clear()
     assert store.get_case("B")["host"] == {"hostname": "original"}
-    entry = {"sequence": 0, "entry_hash": "first"}
+    entry = {"sequence": 0, "entry_hash": "first", "prev_entry_hash": "0" * 64}
     result = store.apply_run("B", [entry], [], [])
     entry.clear()
     result["entries"].clear()
@@ -34,7 +34,7 @@ def test_return_values_and_inputs_are_detached(store):
 
 
 def test_failed_cycle_cannot_replace_the_mission(store):
-    entry = {"sequence": 0, "entry_hash": "first"}
+    entry = {"sequence": 0, "entry_hash": "first", "prev_entry_hash": "0" * 64}
     before = deepcopy(store.apply_run("C", [entry], [], []))
     mission = mem.new_mission("C")
     mem.add_hypothesis(mission, actor="op", text="discard")
@@ -79,3 +79,11 @@ def test_duplicate_create_preserves_existing_case(store):
     with pytest.raises(ConcurrentModificationError):
         store.create_case("C", {}, "other")
     assert store.get_case("C")["examiner_id"] == "op"
+
+
+def test_validating_an_iterator_does_not_consume_its_entries(store):
+    row = {"sequence": 0, "entry_hash": "first", "prev_entry_hash": "0" * 64}
+    store.apply_run("C", (item for item in [row]),
+                    iter([{"verdict_state": "MALICE_HIGH"}]), [])
+    assert store.get_case("C")["status"] == "malice"
+    assert store.get_case("C")["entries"] == [row]
