@@ -50,6 +50,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from typing import Optional
 
 log = logging.getLogger("annaconda.oidc")
@@ -108,16 +109,23 @@ def _https_get_json(url: str) -> dict:
         return json.loads(resp.read())
 
 
+@dataclass
+class _IssuerKeys:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    document: Optional[dict] = None
+    fetched: float = 0
+    retry_after: float = 0
+
+
 class _KeyCache:
     def __init__(self):
         self._lock = threading.Lock()
-        self._keys: dict[str, tuple[float, dict]] = {}   # iss -> (fetched_at, jwks)
-        self._last_refetch: dict[str, float] = {}
+        self._issuers: dict[str, _IssuerKeys] = {}
 
     def clear(self) -> None:
+        # In-flight loads can only populate their detached issuer object.
         with self._lock:
-            self._keys.clear()
-            self._last_refetch.clear()
+            self._issuers.clear()
 
     def _load(self, issuer: str) -> dict:
         path = _jwks_files().get(issuer)
@@ -135,24 +143,34 @@ class _KeyCache:
         return _https_get_json(jwks_uri)
 
     def jwk(self, issuer: str, kid: Optional[str]) -> Optional[dict]:
-        now = time.monotonic()
+        # Only configured issuers reach this point. Serialize discovery for
+        # one issuer without holding up independent identity providers.
         with self._lock:
-            cached = self._keys.get(issuer)
-            if cached is None or now - cached[0] > KEY_TTL_S:
-                cached = (now, self._load(issuer))
-                self._keys[issuer] = cached
-            key = _select(cached[1], kid)
-            if key is not None:
-                return key
-            # Unknown kid: the issuer may have rotated. Refetch, but not more
-            # than once a minute per issuer.
-            if now - self._last_refetch.get(issuer, -REFETCH_MIN_INTERVAL_S) \
-                    < REFETCH_MIN_INTERVAL_S:
+            state = self._issuers.get(issuer)
+            if state is None:
+                state = self._issuers[issuer] = _IssuerKeys()
+
+        with state.lock:
+            now = time.monotonic()
+            fresh = state.document is not None and now - state.fetched < KEY_TTL_S
+            if fresh:
+                key = _select(state.document, kid)
+                if key is not None:
+                    return key
+            if now < state.retry_after:
                 return None
-            self._last_refetch[issuer] = now
-            cached = (now, self._load(issuer))
-            self._keys[issuer] = cached
-            return _select(cached[1], kid)
+
+            # Bound failures as well as unknown-key refreshes. Expired keys
+            # never become usable again until a fresh load succeeds.
+            state.retry_after = now + REFETCH_MIN_INTERVAL_S
+            document = self._load(issuer)
+            key = _select(document, kid)
+            state.document = document
+            state.fetched = time.monotonic()
+            if not fresh and key is not None:
+                # Allow an immediate rotation after a successful cold lookup.
+                state.retry_after = 0
+            return key
 
 
 def _select(jwks: dict, kid: Optional[str]) -> Optional[dict]:
@@ -195,6 +213,11 @@ def verify(token: str) -> Optional[dict]:
         if jwk is None:
             log.warning("no unique signing key for kid %r from %s",
                         header.get("kid"), issuer)
+            return None
+        if jwk.get("use", "sig") != "sig":
+            return None
+        operations = jwk.get("key_ops", ["verify"])
+        if not isinstance(operations, list) or "verify" not in operations:
             return None
         if jwk.get("kty") != ALLOWED_ALGORITHMS[alg]:
             log.warning("key type %r does not match algorithm %s — refused",

@@ -190,3 +190,16 @@ def test_an_acknowledgement_records_whether_the_examiner_was_verified(client):
     assert entry["acknowledged"] is True
     assert entry["acknowledged_by_authenticated"] is False
     assert entry["acknowledged_by"] == "perito-01"
+
+
+@pytest.mark.parametrize("claims", [
+    {"email": "user@example.test"},
+    {"email": "user@example.test", "email_verified": "false"},
+    {"email": "user@example.test", "email_verified": 1},
+    {"email": 123, "email_verified": True},
+])
+def test_google_email_requires_explicit_verification(monkeypatch, claims):
+    monkeypatch.setenv(pr.AUDIENCE_ENV, "https://service.example.test")
+    monkeypatch.setattr("google.oauth2.id_token.verify_oauth2_token",
+                        lambda *args: claims)
+    assert pr.verify_identity_token("test") is None
