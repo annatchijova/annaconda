@@ -74,11 +74,12 @@ def test_memory_cannot_move_a_sealed_verdict_or_the_case_status():
     from service.case_store import MemoryCaseStore, _apply_run
 
     store = MemoryCaseStore()
-    case = store.create_case("CASE-M", {"hostname": "WIN11"}, "perito")
+    store.create_case("CASE-M", {"hostname": "WIN11"}, "perito")
     sealed = [{"verdict_state": "MALICE_HIGH", "entry_hash": "a" * 64,
                "sequence": 0, "score": "3/4"}]
     store.apply_run("CASE-M", [{"entry_hash": "a" * 64, "sequence": 0}],
                     sealed, [])
+    case = store.get_case("CASE-M")
     before_status = case["status"]
     before_worst = case["worst_verdict"]
     before_entries = copy.deepcopy(case["entries"])

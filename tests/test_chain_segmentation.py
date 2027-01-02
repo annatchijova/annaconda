@@ -513,3 +513,29 @@ def test_a_second_cycle_that_read_current_state_is_accepted(store):
     stored = store.get_case("CONT")["entries"]
     assert [e["sequence"] for e in stored] == [0, 1]
     assert verify_stream(stored)["chain_ok"]
+
+
+@pytest.mark.parametrize("operation", ["recreate", "delete", "advance"])
+def test_commit_rechecks_case_before_writing_segments(store, monkeypatch, operation):
+    """Exercise the transaction callback against a changed document."""
+    from unittest.mock import Mock
+    from google.cloud import firestore
+
+    store.create_case("TX", {"hostname": "original"}, "op")
+    stale = store.get_case("TX")
+    if operation == "delete":
+        store.delete_case("TX")
+    elif operation == "advance":
+        store.apply_run("TX", [], [{"verdict_state": "BENIGN_HIGH"}], [])
+    transaction = Mock()
+    monkeypatch.setattr(store._db, "transaction", lambda: transaction, raising=False)
+    monkeypatch.setattr(firestore, "transactional", lambda callback: callback)
+    original_get = FakeDocument.get
+    monkeypatch.setattr(FakeDocument, "get",
+                        lambda self, transaction=None: original_get(self))
+    with pytest.raises(chain_store.ConcurrentModificationError):
+        if operation == "recreate":
+            store.create_case("TX", {}, "other")
+        else:
+            store._persist(stale)
+    transaction.set.assert_not_called()

@@ -206,14 +206,14 @@ def test_an_abstain_question_reaches_the_fleets_memory():
     from service.case_store import MemoryCaseStore
 
     store = MemoryCaseStore()
-    case = store.create_case("AB-1", HOST, "perito")
-    store.apply_run("AB-1", [], [{"verdict_state": "ABSTAIN_INSUFFICIENT"}], [])
+    store.create_case("AB-1", HOST, "perito")
+    case = store.apply_run("AB-1", [], [{"verdict_state": "ABSTAIN_INSUFFICIENT"}], [])
     questions = [q["question"] for q in case["mission"]["open_questions"]]
     assert any(q.startswith("ABSTAIN_INSUFFICIENT") for q in questions), questions
     assert mem.brief(case["mission"])["unresolved_questions"]
 
     # and a later definitive run closes it in memory too
-    store.apply_run("AB-1", [], [{"verdict_state": "BENIGN_HIGH"}], [])
+    case = store.apply_run("AB-1", [], [{"verdict_state": "BENIGN_HIGH"}], [])
     assert not mem.brief(case["mission"])["unresolved_questions"]
 
 

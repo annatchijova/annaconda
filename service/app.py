@@ -71,6 +71,13 @@ app = FastAPI(
     version="0.1.0",
 )
 
+
+@app.exception_handler(ConcurrentModificationError)
+async def case_write_conflict(request: Request, exc: ConcurrentModificationError):
+    """Surface write races even on routes without a local conflict handler."""
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 # Shared assets (the one design system + any static files). Mounted so every
 # page links /assets/app.css instead of inlining its own <style> and drifting.
 app.mount("/assets", StaticFiles(directory=str(STATIC_DIR)), name="assets")
@@ -491,8 +498,6 @@ def create_case(req: CaseCreateRequest) -> dict:
         raise HTTPException(status_code=429,
                             detail="rate limited — each case joins the "
                                    "autonomous sweep; try again in a few seconds")
-    if _CASE_STORE.get_case(req.case_id) is not None:
-        raise HTTPException(status_code=409, detail=f"case {req.case_id} already exists")
     host = {"client_id": req.client_id, "hostname": req.hostname, "os": "windows"}
     case = _CASE_STORE.create_case(req.case_id, host, req.examiner_id,
                                    scenario=req.scenario)

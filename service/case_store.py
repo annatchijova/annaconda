@@ -19,6 +19,8 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -258,9 +260,8 @@ class MemoryCaseStore:
 
     def __init__(self):
         self._cases: dict[str, dict] = {}
-        # Serialize writes to the same case: two concurrent runs must not both
-        # extend one sealed chain, which would break it permanently (R3-2). The
-        # lock makes each write atomic; _check_continuation rejects the loser.
+        # Published snapshots are never mutated. Hold the lock only while
+        # reading or replacing references, never while copying a long chain.
         self._lock = threading.Lock()
 
     def create_case(self, case_id: str, host: dict, examiner_id: str,
@@ -276,45 +277,82 @@ class MemoryCaseStore:
             "scenario": scenario,
             "mission": new_mission(case_id),
         }
-        self._cases[case_id] = case
+        snapshot = deepcopy(case)
+        with self._lock:
+            if case_id in self._cases:
+                raise ConcurrentModificationError(f"case {case_id} already exists")
+            self._cases[case_id] = snapshot
         return case
 
     def get_case(self, case_id: str) -> Optional[dict]:
-        return self._cases.get(case_id)
+        with self._lock:
+            snapshot = self._cases.get(case_id)
+        return deepcopy(snapshot)
 
     def delete_case(self, case_id: str) -> None:
-        self._cases.pop(case_id, None)
+        with self._lock:
+            self._cases.pop(case_id, None)
 
     def list_cases(self) -> list[dict]:
-        rows = [_summarize(c) for c in self._cases.values()]
+        with self._lock:
+            cases = list(self._cases.values())
+        rows = [deepcopy(_summarize(c)) for c in cases]
         rows.sort(key=lambda r: (verdict_rank(r["worst_verdict"]),
                                  r["updated_utc"] or ""), reverse=True)
         return rows
 
-    def apply_run(self, case_id: str, entries, verdicts, audit) -> dict:
+    @contextmanager
+    def _edit(self, case_id: str, mission: Optional[dict] = None):
+        """Publish a complete update only if its source snapshot is current."""
         with self._lock:
-            case = self._cases[case_id]
-            _check_continuation(case, entries)
-            _apply_run(case, entries, verdicts, audit)
-            return case
+            original = self._cases[case_id]
+        case = original.copy()
+        if mission is not None:
+            previous = original["mission"]["journal"]
+            mission = deepcopy(mission)
+            journal = mission["journal"]
+            if (len(journal) < len(previous)
+                    or any(old != new for old, new in zip(previous, journal))):
+                raise ConcurrentModificationError("mission journal diverged")
+            if (previous and len(journal) > len(previous)
+                    and journal[len(previous)].get("prev_hash") != previous[-1]["entry_hash"]):
+                raise ConcurrentModificationError("mission appended against a stale head")
+            case["mission"] = mission
+        else:
+            case["mission"] = deepcopy(original["mission"])
+        yield case
+        with self._lock:
+            if self._cases.get(case_id) is not original:
+                raise ConcurrentModificationError("case changed during update")
+            self._cases[case_id] = case
+
+    @staticmethod
+    def _append(case, entries, verdicts, audit):
+        # Existing entries are immutable inside the store. Copy only list
+        # containers, new data, and working state that adjudication can edit.
+        _check_continuation(case, entries)
+        for field in ("entries", "verdicts", "audit_trail"):
+            case[field] = list(case[field])
+        case["open_question"] = deepcopy(case["open_question"])
+        _apply_run(case, *deepcopy((entries, verdicts, audit)))
+
+    def apply_run(self, case_id: str, entries, verdicts, audit) -> dict:
+        with self._edit(case_id) as case:
+            self._append(case, entries, verdicts, audit)
+        return deepcopy(case)
 
     def save_mission(self, case_id: str, mission: dict) -> None:
-        with self._lock:
-            self._cases[case_id]["mission"] = mission
+        with self._edit(case_id, mission):
+            pass
 
     def apply_cycle(self, case_id: str, entries, verdicts, audit,
                     mission: dict) -> dict:
-        with self._lock:
-            case = self._cases[case_id]
-            # Mission is attached BEFORE the run so _apply_run mutates the same
-            # mission object the cycle reasoned into (one object, one chain).
-            case["mission"] = mission
+        with self._edit(case_id, mission) as case:
             if verdicts:
-                _check_continuation(case, entries)
-                _apply_run(case, entries, verdicts, audit)
+                self._append(case, entries, verdicts, audit)
             else:
                 case["updated_utc"] = _now()
-            return case
+        return deepcopy(case)
 
 
 # The four lists that grow without bound on a long-running case. They are
@@ -436,20 +474,24 @@ class FirestoreCaseStore:
                 index["journal"])
         return case
 
-    def _persist(self, case: dict) -> None:
+    def _persist(self, case: dict, *, creating: bool = False) -> None:
         doc, chains = _split_chains(case)
         case_ref = self._col.document(case["case_id"])
 
-        # Concurrency (R3-1): the segment writes and the case-document commit
-        # must land atomically, and the append must be checked against the
-        # CURRENT stored index — not the (possibly stale) one this run read — so
-        # a second writer that advanced the chain in between is rejected rather
-        # than silently overwriting a sealed run. A backend without transactions
-        # (the test double) takes the direct path: the same check runs, but with
-        # no concurrency guarantee (the doubles never exercise two writers).
+        def checked_index(snap):
+            if creating and snap.exists:
+                raise ConcurrentModificationError(f"case {case['case_id']} already exists")
+            if not creating and not snap.exists:
+                raise ConcurrentModificationError("case deleted during update")
+            current = (snap.to_dict() or {}).get("chain_index") or {}
+            if current != (case.get("chain_index") or {}):
+                raise ConcurrentModificationError("case history changed during update")
+            return current
+
+        # Only the transaction path makes the check and writes atomic.
         if getattr(self._db, "transaction", None) is None:
             doc["chain_index"] = self._append_chains(
-                case["case_id"], case.get("chain_index") or {}, chains)
+                case["case_id"], checked_index(case_ref.get()), chains)
             case_ref.set(doc)
             case["chain_index"] = doc["chain_index"]
             return
@@ -462,11 +504,7 @@ class FirestoreCaseStore:
             # precede all writes in a Firestore transaction; _append_chains only
             # writes, so this ordering holds.
             snap = case_ref.get(transaction=transaction)
-            current_index = ((snap.to_dict() or {}).get("chain_index") or {}
-                             if snap.exists else {})
-            # _append_chains runs SegmentedChain.check against current_index: if
-            # another writer advanced the chain, the run's entries no longer
-            # chain onto the stored head and check raises ConcurrentModificationError.
+            current_index = checked_index(snap)
             new_index = self._append_chains(
                 case["case_id"], current_index, chains, transaction=transaction)
             payload = dict(doc, chain_index=new_index)
@@ -491,7 +529,7 @@ class FirestoreCaseStore:
             "mission": new_mission(case_id),
             "chain_index": {},
         }
-        self._persist(case)
+        self._persist(case, creating=True)
         return case
 
     def get_case(self, case_id: str) -> Optional[dict]:
