@@ -25,7 +25,7 @@ production.
 from __future__ import annotations
 
 import json
-from typing import Iterable, Optional, Protocol
+from typing import Optional, Protocol
 
 # Firestore's hard limit is 1 MiB per document, including keys, overhead and
 # index entries. Segments are capped well below it: the cost of a smaller
@@ -39,7 +39,7 @@ MAX_ENTRY_BYTES = SEGMENT_MAX_BYTES
 
 
 class ChainStoreError(ValueError):
-    """An entry could not be stored in any segment."""
+    """A chain could not be stored or reconstructed safely."""
 
 
 class ConcurrentModificationError(RuntimeError):
@@ -200,7 +200,7 @@ class SegmentedChain:
                     f"{stored_head[:12]}… — it was minted against state that "
                     f"has since been replaced")
 
-    def append_from(self, index: dict, chain: list) -> dict:
+    def append_from(self, index: dict, chain: list, *, atomic: bool = False) -> dict:
         """Store whatever part of ``chain`` is not yet committed.
 
         Only the segments the new entries land in are written, and each is
@@ -209,7 +209,9 @@ class SegmentedChain:
         duplicating entries.
         """
         index = dict(index or new_index())
-        chain = list(chain or [])
+        # _split_chains already snapshots these lists before the transaction.
+        if not isinstance(chain, list):
+            chain = list(chain or [])
         already = int(index.get("count", 0))
         if len(chain) <= already:
             return index
@@ -217,6 +219,11 @@ class SegmentedChain:
         updated = plan_appends(index, chain[already:])
         boundaries = updated["boundaries"]
         first_touched = max(0, len(index.get("boundaries") or []) - 1)
+        # On rollover an atomic store cannot have an uncommitted suffix.
+        # Direct stores still rewrite the old tail to clear any failed write.
+        if (atomic and already and first_touched + 1 < len(boundaries)
+                and boundaries[first_touched + 1] == already):
+            first_touched += 1
         for number in range(first_touched, len(boundaries)):
             start = boundaries[number]
             end = (boundaries[number + 1] if number + 1 < len(boundaries)
@@ -233,25 +240,46 @@ class SegmentedChain:
         commit point, so entries a half-finished write left in a segment beyond
         it are not yet part of the record and must not be read as if they were.
         """
-        index = index or {}
+        if not isinstance(index, dict):
+            raise ChainStoreError(f"invalid index for chain {self.field!r}")
+        starts = index.get("boundaries")
+        count = index.get("count")
+        segments = index.get("segments")
+        if (type(count) is not int or count < 0
+                or not isinstance(starts, list)
+                or type(segments) is not int or segments != len(starts)
+                or bool(count) != bool(starts)
+                or (starts and starts[0] != 0)):
+            raise ChainStoreError(f"invalid index for chain {self.field!r}")
+
         out: list = []
-        for number in range(int(index.get("segments", 0))):
+        for number, start in enumerate(starts):
+            last = number == segments - 1
+            end = count if last else starts[number + 1]
+            if type(start) is not int or type(end) is not int or not start < end <= count:
+                raise ChainStoreError(f"invalid boundaries for chain {self.field!r}")
             doc = self.collection.read(segment_id(self.field, number))
             if doc is None:
-                # A missing segment is a hole in a chain that claims to be
-                # unbroken. Say so loudly: a verifier handed a silently short
-                # list would report a clean chain over incomplete history.
                 raise ChainStoreError(
-                    f"segment {number} of chain {self.field!r} is missing — the "
-                    f"stored history is incomplete and must not be verified as "
-                    f"if it were whole")
-            out.extend(doc.get("items", []))
-        committed = int(index.get("count", len(out)))
-        if len(out) < committed:
-            raise ChainStoreError(
-                f"chain {self.field!r} claims {committed} entries but only "
-                f"{len(out)} are stored — the history is incomplete")
-        return out[:committed]
+                    f"segment {number} of chain {self.field!r} is missing — "
+                    "the stored history is incomplete")
+            if (not isinstance(doc, dict) or doc.get("field") != self.field
+                    or type(doc.get("segment")) is not int or doc["segment"] != number
+                    or type(doc.get("start")) is not int or doc["start"] != start
+                    or not isinstance(doc.get("items"), list)):
+                raise ChainStoreError(f"invalid segment {number} of chain {self.field!r}")
+            items = doc["items"]
+            expected = end - start
+            if len(items) < expected or (not last and len(items) != expected):
+                raise ChainStoreError(
+                    f"segment {number} of chain {self.field!r} has {len(items)} "
+                    f"entries, expected {expected} — incomplete or inconsistent history")
+            # Only the final segment can contain an uncommitted suffix.
+            out.extend(items if len(items) == expected else items[:expected])
+
+        if index.get("head") is not None and (not out or head_of(out[-1]) != index["head"]):
+            raise ChainStoreError(f"committed head mismatch for chain {self.field!r}")
+        return out
 
     def delete_all(self, index: dict) -> None:
         for number in range(int((index or {}).get("segments", 0))):

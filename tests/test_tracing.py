@@ -15,8 +15,8 @@ import pytest
 
 pytest.importorskip("opentelemetry.sdk")
 
-from opentelemetry import trace  # noqa: E402
 from opentelemetry.sdk.trace import TracerProvider  # noqa: E402
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
     InMemorySpanExporter,
@@ -29,26 +29,19 @@ REPO = Path(__file__).resolve().parent.parent
 HOST = {"client_id": "C.1", "hostname": "WIN11-VICTIM", "os": "windows"}
 
 
-@pytest.fixture(scope="module")
-def exporter():
-    """Install a real tracer provider once, then re-import the span helper so it
-    binds to it (the module caches its tracer at import time)."""
-    exp = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exp))
-    try:
-        trace.set_tracer_provider(provider)
-    except Exception:  # noqa: BLE001 — already set by another test run
-        pass
+@pytest.fixture
+def exporter(monkeypatch):
+    """Isolate fleet spans even if another SDK installed a global provider."""
+    from agent import _tracing
 
-    import importlib
-    import agent._tracing
-    import agent.autonomy
-    import agent.fleet
-    importlib.reload(agent._tracing)
-    importlib.reload(agent.fleet)
-    importlib.reload(agent.autonomy)
-    yield exp
+    exp = InMemorySpanExporter()
+    provider = TracerProvider(sampler=ALWAYS_ON)
+    provider.add_span_processor(SimpleSpanProcessor(exp))
+    monkeypatch.setattr(_tracing, "_TRACER", provider.get_tracer("annaconda.fleet"))
+    try:
+        yield exp
+    finally:
+        provider.shutdown()
 
 
 def _session(fixtures="attack", case_id="TRACE"):

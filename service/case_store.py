@@ -408,7 +408,8 @@ class FirestoreCaseStore:
                 updated.get(field) or new_index(), chains.get(field, []))
         for field in _CHAINED:
             updated[field] = SegmentedChain(collection, field).append_from(
-                updated.get(field) or new_index(), chains.get(field, []))
+                updated.get(field) or new_index(), chains.get(field, []),
+                atomic=transaction is not None)
         return updated
 
     def _assemble(self, case: dict) -> dict:
